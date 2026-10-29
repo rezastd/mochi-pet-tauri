@@ -1,0 +1,1277 @@
+<script lang="ts">
+  import { createEventDispatcher } from 'svelte';
+  import {
+    notesStore,
+    tasksStore,
+    wellnessStore,
+  } from '../lib/assistant';
+  import {
+    moodTrackerStore,
+    MOOD_CONFIG,
+    type UserMoodRating,
+  } from '../lib/moodTracker';
+  import { profileStore } from '../lib/profile';
+  import { mood } from '../lib/mood';
+  import {
+    speakText,
+    companionVoiceName,
+    COMPANION_VOICE_OPTIONS,
+  } from '../lib/audio';
+  import {
+    checkLMStudioStatus,
+    pingLMStudioInference,
+    queryLMStudioBackend,
+    safeUserName,
+  } from '../lib/lmStudio';
+  import { onMount } from 'svelte';
+  import AvatarPicker from './AvatarPicker.svelte';
+
+  export let activeTab: 'notes' | 'tasks' | 'wellness' | 'ideate' | 'mood' | 'settings' = 'notes';
+
+  const dispatch = createEventDispatcher();
+
+  // Voice settings
+  let voiceOptions = COMPANION_VOICE_OPTIONS;
+  let selectedVoice = $companionVoiceName || 'Ana';
+
+  // LM Studio Diagnostic & Test state
+  let lmStudioStatus: 'checking' | 'connected' | 'disconnected' = 'checking';
+  let lmStudioModel = 'lfm3-audio-2b';
+  let lmStudioPingResult = '';
+  let isPinging = false;
+  let isGeneratingIdea = false;
+
+  async function checkLMStudioConnection() {
+    lmStudioStatus = 'checking';
+    const res = await checkLMStudioStatus();
+    if (res.connected) {
+      lmStudioStatus = 'connected';
+      lmStudioModel = res.model || 'lfm3-audio-2b';
+    } else {
+      lmStudioStatus = 'disconnected';
+    }
+  }
+
+  async function pingLMStudio() {
+    isPinging = true;
+    lmStudioPingResult = 'Querying LM Studio (lfm3-audio-2b)...';
+    const res = await pingLMStudioInference(
+      $profileStore.petName,
+      $profileStore.userName,
+      lmStudioModel
+    );
+    if (res.ok) {
+      lmStudioStatus = 'connected';
+      lmStudioModel = res.model;
+      lmStudioPingResult = `⚡ Inferred in ${res.elapsedSec}s via ${res.model}:\n"${res.reply}"`;
+      speakText(res.reply);
+    } else {
+      lmStudioStatus = 'disconnected';
+      lmStudioPingResult = `❌ Could not reach LM Studio (${res.error || 'offline'}). Ensure Local Server is running on port 1234.`;
+    }
+    isPinging = false;
+  }
+
+  onMount(async () => {
+    if (!voiceOptions.some((v) => v.id === selectedVoice)) {
+      selectedVoice = 'Ana';
+      companionVoiceName.set('Ana');
+    }
+    checkLMStudioConnection();
+  });
+
+  function handleVoiceChange() {
+    companionVoiceName.set(selectedVoice);
+  }
+
+  function handleTestVoice() {
+    companionVoiceName.set(selectedVoice);
+    const targetUser = safeUserName($profileStore.userName, $profileStore.petName);
+    speakText(`Hi ${targetUser}! I'm ${$profileStore.petName}, using the ${selectedVoice} companion voice!`);
+  }
+
+  // Notes state
+  let noteInput = '';
+  let noteCategory: 'note' | 'idea' = 'note';
+  let noteFilter: 'all' | 'note' | 'idea' = 'all';
+
+  // Tasks state
+  let taskInput = '';
+
+  // Ideation state
+  let ideationInput = '';
+  let brainstormResult = '';
+  const brainstormPrompts = [
+    'How can we make this experience 10x more delightful?',
+    'What if this was zero-UI or voice-first?',
+    'Can we turn this chore into a fun mini-game?',
+    'What would a calm, cozy version of this look like?',
+    'How would a Tamagotchi handle this problem?',
+  ];
+
+  // Mood wrap-up state
+  let selectedMoodRating: UserMoodRating = 'calm';
+  let moodReflectionInput = '';
+  const moodRatings: UserMoodRating[] = ['great', 'calm', 'tired', 'stressed', 'overwhelmed'];
+
+  // Settings state
+  let editPetName = $profileStore.petName;
+  let editUserName = $profileStore.userName;
+  let waterInterval = $profileStore.waterReminderMinutes;
+  let stretchInterval = $profileStore.stretchReminderMinutes;
+  let remindersToggle = $profileStore.remindersEnabled;
+
+  function handleAddNote() {
+    if (!noteInput.trim()) return;
+    notesStore.addNote(noteInput, noteCategory);
+    noteInput = '';
+    mood.setHappy();
+  }
+
+  function handleAddTask() {
+    if (!taskInput.trim()) return;
+    tasksStore.addTask(taskInput);
+    taskInput = '';
+    mood.setHappy();
+  }
+
+  async function handleGenerateIdea(customPrompt?: string) {
+    const topic = (customPrompt || ideationInput).trim() || 'a creative desktop pet feature';
+    isGeneratingIdea = true;
+    brainstormResult = 'Brainstorming with LFM3... 💡';
+    mood.setExcited();
+
+    const targetUser = safeUserName($profileStore.userName, $profileStore.petName);
+    const sysPrompt = `Your name is ${$profileStore.petName}, a cute, creative personal companion for ${targetUser}. Give 2 brief, delightfully clever, actionable ideas for ${targetUser}'s prompt. Keep it concise, inspiring, and lovable!`;
+
+    const res = await queryLMStudioBackend(
+      `Brainstorm creative ideas for: ${topic}`,
+      $profileStore.petName,
+      targetUser,
+      sysPrompt,
+      120
+    );
+
+    if (res.ok && res.text) {
+      brainstormResult = res.text;
+      speakText(`Here's an idea brainstormed with LFM3!`);
+      isGeneratingIdea = false;
+      return;
+    }
+
+    const sparks = [
+      `How about a micro-habit tracker that rewards you with dumpling stickers?`,
+      `What if "${topic}" had an ambient audio mode with rain & lo-fi chimes?`,
+      `Could we simplify "${topic}" to just one physical button or voice shortcut?`,
+      `Imagine if "${topic}" synchronized with your calendar to protect your focus blocks!`,
+      `What if you collaborated with a friend or pet buddy on "${topic}"?`,
+    ];
+    brainstormResult = sparks[Math.floor(Math.random() * sparks.length)];
+    isGeneratingIdea = false;
+  }
+
+  function saveBrainstormAsIdea() {
+    if (!brainstormResult) return;
+    notesStore.addNote(brainstormResult, 'idea');
+    brainstormResult = '';
+    activeTab = 'notes';
+    noteFilter = 'idea';
+    mood.setExcited();
+  }
+
+  function handleLogMood() {
+    const entry = moodTrackerStore.logMood(selectedMoodRating, moodReflectionInput);
+    const cfg = MOOD_CONFIG[selectedMoodRating];
+    const reply = `Logged your mood as ${cfg.emoji} ${cfg.label}! ${cfg.empatheticResponse}`;
+    speakText(reply);
+    moodReflectionInput = '';
+  }
+
+  function handleSaveSettings() {
+    companionVoiceName.set(selectedVoice);
+    profileStore.updateProfile({
+      petName: editPetName.trim() || 'Mochi',
+      userName: editUserName.trim() || 'Friend',
+      waterReminderMinutes: Number(waterInterval) || 45,
+      stretchReminderMinutes: Number(stretchInterval) || 60,
+      remindersEnabled: remindersToggle,
+    });
+    dispatch('close');
+  }
+
+  function close() {
+    dispatch('close');
+  }
+
+  $: filteredNotes = $notesStore.filter((n) => (noteFilter === 'all' ? true : n.category === noteFilter));
+  $: completedTasks = $tasksStore.filter((t) => t.completed).length;
+  $: todayMoodEntry = moodTrackerStore.getTodayEntry();
+</script>
+
+<div class="drawer-container">
+  <!-- Header Bar -->
+  <div class="drawer-header">
+    <div class="nav-tabs">
+      <button
+        class="tab-btn"
+        class:active={activeTab === 'notes'}
+        on:click={() => (activeTab = 'notes')}
+        title="Notes & Ideas"
+      >
+        📝 Notes
+      </button>
+      <button
+        class="tab-btn"
+        class:active={activeTab === 'tasks'}
+        on:click={() => (activeTab = 'tasks')}
+        title="Tasks"
+      >
+        ✅ Tasks
+      </button>
+      <button
+        class="tab-btn"
+        class:active={activeTab === 'wellness'}
+        on:click={() => (activeTab = 'wellness')}
+        title="Drink & Stretch"
+      >
+        💧 Care
+      </button>
+      <button
+        class="tab-btn"
+        class:active={activeTab === 'ideate'}
+        on:click={() => (activeTab = 'ideate')}
+        title="Ideation"
+      >
+        💡 Ideas
+      </button>
+      <button
+        class="tab-btn"
+        class:active={activeTab === 'mood'}
+        on:click={() => (activeTab = 'mood')}
+        title="End-of-Work Mood Check-in"
+      >
+        🌅 Mood
+      </button>
+      <button
+        class="tab-btn icon-only"
+        class:active={activeTab === 'settings'}
+        on:click={() => (activeTab = 'settings')}
+        title="Settings"
+      >
+        ⚙️
+      </button>
+    </div>
+
+    <button class="close-btn" on:click={close} title="Close Assistant Drawer">✕</button>
+  </div>
+
+  <!-- Content Section -->
+  <div class="drawer-body">
+    <!-- TAB: NOTES & IDEAS -->
+    {#if activeTab === 'notes'}
+      <div class="tab-pane">
+        <div class="sub-filter-row">
+          <button class="pill" class:active={noteFilter === 'all'} on:click={() => (noteFilter = 'all')}>
+            All ({$notesStore.length})
+          </button>
+          <button class="pill" class:active={noteFilter === 'note'} on:click={() => (noteFilter = 'note')}>
+            📝 Notes
+          </button>
+          <button class="pill" class:active={noteFilter === 'idea'} on:click={() => (noteFilter = 'idea')}>
+            💡 Ideas
+          </button>
+        </div>
+
+        <div class="input-card">
+          <input
+            type="text"
+            bind:value={noteInput}
+            placeholder={noteCategory === 'idea' ? 'Spark a new idea...' : 'Jot a quick note...'}
+            class="clean-input"
+            on:keydown={(e) => e.key === 'Enter' && handleAddNote()}
+          />
+          <div class="input-actions">
+            <button
+              class="type-toggle"
+              class:is-idea={noteCategory === 'idea'}
+              on:click={() => (noteCategory = noteCategory === 'idea' ? 'note' : 'idea')}
+            >
+              {noteCategory === 'idea' ? '💡 Idea' : '📝 Note'}
+            </button>
+            <button class="btn-sm" on:click={handleAddNote}>+ Add</button>
+          </div>
+        </div>
+
+        <div class="items-list">
+          {#if filteredNotes.length === 0}
+            <div class="empty-state">No notes found. Jot one down or speak to {$profileStore.petName}!</div>
+          {:else}
+            {#each filteredNotes as note (note.id)}
+              <div class="item-card" class:idea-card={note.category === 'idea'}>
+                <div class="item-header">
+                  <span class="category-tag">{note.category === 'idea' ? '💡 Idea' : '📝 Note'}</span>
+                  <button class="del-btn" on:click={() => notesStore.deleteNote(note.id)}>✕</button>
+                </div>
+                <p class="item-content">{note.content}</p>
+              </div>
+            {/each}
+          {/if}
+        </div>
+      </div>
+
+    <!-- TAB: TASKS -->
+    {:else if activeTab === 'tasks'}
+      <div class="tab-pane">
+        <div class="task-summary-row">
+          <span>{completedTasks} of {$tasksStore.length} completed</span>
+          {#if completedTasks > 0}
+            <button class="link-btn" on:click={tasksStore.clearCompleted}>Clear completed</button>
+          {/if}
+        </div>
+
+        <div class="input-card">
+          <input
+            type="text"
+            bind:value={taskInput}
+            placeholder="Add task or say 'Add task ...'..."
+            class="clean-input"
+            on:keydown={(e) => e.key === 'Enter' && handleAddTask()}
+          />
+          <button class="btn-sm" on:click={handleAddTask}>+ Add</button>
+        </div>
+
+        <div class="items-list">
+          {#if $tasksStore.length === 0}
+            <div class="empty-state">All caught up! Nothing on your to-do list 🎉</div>
+          {:else}
+            {#each $tasksStore as task (task.id)}
+              <div class="task-card" class:done={task.completed}>
+                <label class="task-checkbox-label">
+                  <input
+                    type="checkbox"
+                    checked={task.completed}
+                    on:change={() => tasksStore.toggleTask(task.id)}
+                  />
+                  <span class="task-text">{task.text}</span>
+                </label>
+                <button class="del-btn" on:click={() => tasksStore.deleteTask(task.id)}>✕</button>
+              </div>
+            {/each}
+          {/if}
+        </div>
+      </div>
+
+    <!-- TAB: WELLNESS & REMINDERS -->
+    {:else if activeTab === 'wellness'}
+      <div class="tab-pane">
+        <div class="wellness-card">
+          <div class="card-top">
+            <span class="card-title">💧 Hydration Tracker</span>
+            <span class="card-count">{$wellnessStore.waterCount} / {$wellnessStore.waterGoal} glasses</span>
+          </div>
+          <div class="glasses-row">
+            {#each Array($wellnessStore.waterGoal) as _, i}
+              <span class="glass-icon" class:filled={i < $wellnessStore.waterCount}>
+                {i < $wellnessStore.waterCount ? '💧' : '⚪'}
+              </span>
+            {/each}
+          </div>
+          <div class="card-actions">
+            <button class="btn-action water-btn" on:click={() => wellnessStore.logWater()}>
+              +1 Glass Drank 💧
+            </button>
+            <button class="btn-link" on:click={wellnessStore.resetDailyWater}>Reset</button>
+          </div>
+        </div>
+
+        <div class="wellness-card">
+          <div class="card-top">
+            <span class="card-title">🧘 Stretch & Posture</span>
+            <span class="badge-pill">Every {$profileStore.stretchReminderMinutes}m</span>
+          </div>
+          <p class="wellness-tip">Roll your shoulders back, stretch your arms, and unclamp your jaw.</p>
+          <button class="btn-action stretch-btn" on:click={wellnessStore.logStretch}>
+            ✓ Done Stretching! (+affection)
+          </button>
+        </div>
+      </div>
+
+    <!-- TAB: IDEATION -->
+    {:else if activeTab === 'ideate'}
+      <div class="tab-pane">
+        <div class="ideate-hero">
+          <div class="ideate-icon">💡</div>
+          <p class="ideate-desc">Brainstorm creative sparks with {$profileStore.petName}!</p>
+        </div>
+
+        <div class="input-card">
+          <input
+            type="text"
+            bind:value={ideationInput}
+            placeholder="Topic (e.g. coffee shop app, portfolio)..."
+            class="clean-input"
+            on:keydown={(e) => e.key === 'Enter' && handleGenerateIdea()}
+          />
+          <button class="btn-sm" on:click={handleGenerateIdea}>Spark ✨</button>
+        </div>
+
+        {#if brainstormResult}
+          <div class="spark-result-card">
+            <div class="spark-label">✨ {$profileStore.petName}'s Spark:</div>
+            <p class="spark-text">{brainstormResult}</p>
+            <div class="spark-actions">
+              <button class="btn-sm primary" on:click={saveBrainstormAsIdea}>Save to Ideas 💡</button>
+              <button class="btn-sm" on:click={handleGenerateIdea}>Another Spark 🔄</button>
+            </div>
+          </div>
+        {:else}
+          <div class="prompt-chips">
+            <span class="chip-label">Try asking:</span>
+            {#each brainstormPrompts as prompt}
+              <button class="prompt-chip" on:click={() => { ideationInput = prompt; handleGenerateIdea(); }}>
+                {prompt}
+              </button>
+            {/each}
+          </div>
+        {/if}
+      </div>
+
+    <!-- TAB: MOOD & END-OF-WORK CHECK-IN -->
+    {:else if activeTab === 'mood'}
+      <div class="tab-pane">
+        <div class="mood-tab-header">
+          <div class="tab-badge">🌅 Work Wrap-Up</div>
+          <h4 class="mood-tab-title">How's today going, {$profileStore.userName}?</h4>
+          <p class="mood-tab-subtitle">Take a moment to check in with how you feel.</p>
+        </div>
+
+        <!-- Rating selection -->
+        <div class="mood-pill-grid">
+          {#each moodRatings as r}
+            {@const cfg = MOOD_CONFIG[r]}
+            <button
+              type="button"
+              class="mood-select-pill"
+              class:active={selectedMoodRating === r}
+              on:click={() => (selectedMoodRating = r)}
+            >
+              <span>{cfg.emoji}</span>
+              <span>{cfg.label}</span>
+            </button>
+          {/each}
+        </div>
+
+        <div class="input-card">
+          <input
+            type="text"
+            bind:value={moodReflectionInput}
+            placeholder="How are you feeling today? (e.g. shipped PR, relaxed)..."
+            class="clean-input"
+            on:keydown={(e) => e.key === 'Enter' && handleLogMood()}
+          />
+          <button class="btn-sm primary" on:click={handleLogMood}>Log 🌅</button>
+        </div>
+
+        <!-- Past reflections -->
+        <div class="journal-history-box">
+          <div class="journal-hdr">Recent Reflections</div>
+          {#if $moodTrackerStore.length === 0}
+            <div class="empty-state">No mood logs yet. Check in when you wrap up work! ✨</div>
+          {:else}
+            {#each $moodTrackerStore.slice(0, 5) as entry (entry.id)}
+              <div class="journal-card">
+                <span class="j-emoji">{entry.emoji}</span>
+                <div class="j-body">
+                  <div class="j-top">
+                    <strong>{entry.label}</strong>
+                    <span class="j-date">{entry.dateStr}</span>
+                  </div>
+                  {#if entry.note}
+                    <p class="j-note">"{entry.note}"</p>
+                  {/if}
+                </div>
+              </div>
+            {/each}
+          {/if}
+        </div>
+      </div>
+
+    <!-- TAB: SETTINGS -->
+    {:else if activeTab === 'settings'}
+      <div class="tab-pane settings-pane">
+        <div class="setting-group">
+          <span class="setting-label">Companion Character</span>
+          <AvatarPicker
+            value={$profileStore.avatar}
+            on:change={(e) => profileStore.updateProfile({ avatar: e.detail })}
+          />
+        </div>
+
+        <div class="setting-group">
+          <label for="companionNameInput" class="setting-label">Companion Name</label>
+          <input id="companionNameInput" type="text" bind:value={editPetName} class="setting-input" />
+        </div>
+
+        <div class="setting-group">
+          <label for="userNameInput" class="setting-label">Your Name</label>
+          <input id="userNameInput" type="text" bind:value={editUserName} class="setting-input" />
+        </div>
+
+        <div class="setting-group">
+          <label for="companionVoiceSelect" class="setting-label">Companion Neural Voice</label>
+          <div style="display: flex; gap: 8px; align-items: center;">
+            <select
+              id="companionVoiceSelect"
+              bind:value={selectedVoice}
+              on:change={handleVoiceChange}
+              class="setting-input"
+              style="flex: 1;"
+            >
+              {#each voiceOptions as vOpt}
+                <option value={vOpt.id}>{vOpt.label}</option>
+              {/each}
+            </select>
+            <button type="button" class="btn-sm" on:click={handleTestVoice} title="Audition voice">
+              🔊 Test
+            </button>
+          </div>
+          <span style="font-size: 11px; color: #777; margin-top: 3px;">
+            Neural TTS engine • Distinct cute companion voices with pitch & prosody tuning.
+          </span>
+        </div>
+
+        <!-- LM Studio Live Diagnostic Card -->
+        <div class="setting-group lm-status-card">
+          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
+            <span class="setting-label" style="margin: 0;">LM Studio Model Brain</span>
+            <span class="status-badge" class:online={lmStudioStatus === 'connected'} class:offline={lmStudioStatus === 'disconnected'}>
+              {lmStudioStatus === 'connected' ? `🟢 Connected (${lmStudioModel})` : '🔴 LM Studio Offline'}
+            </span>
+          </div>
+          <p style="font-size: 11px; color: #666; margin: 0 0 8px 0;">
+            Target: <code>http://localhost:1234/v1</code> • Model: <code>{lmStudioModel}</code>
+          </p>
+          <div style="display: flex; gap: 8px;">
+            <button type="button" class="btn-sm primary" on:click={pingLMStudio} disabled={isPinging}>
+              {isPinging ? 'Pinging LFM3...' : '⚡ Test LFM3 Inference'}
+            </button>
+            <button type="button" class="btn-sm" on:click={checkLMStudioConnection}>
+              🔄 Refresh
+            </button>
+          </div>
+          {#if lmStudioPingResult}
+            <div class="ping-output-box">
+              <pre>{lmStudioPingResult}</pre>
+            </div>
+          {/if}
+        </div>
+
+        <div class="setting-group">
+          <label for="waterIntervalInput" class="setting-label">Water Reminder (Minutes)</label>
+          <input id="waterIntervalInput" type="number" min="15" max="180" bind:value={waterInterval} class="setting-input" />
+        </div>
+
+        <div class="setting-group">
+          <label for="stretchIntervalInput" class="setting-label">Stretch Reminder (Minutes)</label>
+          <input id="stretchIntervalInput" type="number" min="15" max="180" bind:value={stretchInterval} class="setting-input" />
+        </div>
+
+        <div class="setting-toggle-row">
+          <label for="remindersToggle" class="setting-label">Enable Reminders</label>
+          <input id="remindersToggle" type="checkbox" bind:checked={remindersToggle} />
+        </div>
+
+        <div class="settings-actions">
+          <button class="btn-save" on:click={handleSaveSettings}>Save Changes</button>
+          <button class="btn-link" on:click={() => profileStore.resetOnboarding()}>
+            Rerun Onboarding ✨
+          </button>
+        </div>
+      </div>
+    {/if}
+  </div>
+</div>
+
+<style>
+  .drawer-container {
+    position: absolute;
+    top: 40px;
+    left: 10px;
+    right: 10px;
+    bottom: 48px;
+    background: rgba(255, 255, 255, 0.96);
+    backdrop-filter: blur(20px);
+    border: 1px solid rgba(0, 0, 0, 0.09);
+    border-radius: 18px;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.14);
+    display: flex;
+    flex-direction: column;
+    z-index: 50;
+    overflow: hidden;
+    animation: slideUp 0.22s cubic-bezier(0.16, 1, 0.3, 1);
+    -webkit-app-region: no-drag;
+  }
+
+  @keyframes slideUp {
+    0% { transform: translateY(12px); opacity: 0; }
+    100% { transform: translateY(0); opacity: 1; }
+  }
+
+  .drawer-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 8px 10px;
+    border-bottom: 1px solid rgba(0, 0, 0, 0.06);
+    background: rgba(255, 255, 255, 0.85);
+  }
+
+  .nav-tabs {
+    display: flex;
+    gap: 4px;
+    overflow-x: auto;
+  }
+
+  .tab-btn {
+    border: none;
+    background: transparent;
+    padding: 4px 7px;
+    border-radius: 8px;
+    font-size: 11px;
+    font-weight: 600;
+    color: #78716c;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: all 0.15s ease;
+  }
+
+  .tab-btn:hover {
+    background: #f5f5f4;
+    color: #292524;
+  }
+
+  .tab-btn.active {
+    background: #fff0e6;
+    color: #ff7a2e;
+  }
+
+  .tab-btn.icon-only {
+    padding: 4px 6px;
+  }
+
+  .close-btn {
+    border: none;
+    background: #f5f5f4;
+    width: 22px;
+    height: 22px;
+    border-radius: 50%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 11px;
+    color: #78716c;
+    cursor: pointer;
+    transition: all 0.15s ease;
+  }
+
+  .close-btn:hover {
+    background: #e7e5e4;
+    color: #1c1917;
+  }
+
+  .drawer-body {
+    flex: 1;
+    overflow-y: auto;
+    padding: 10px;
+  }
+
+  .tab-pane {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .sub-filter-row {
+    display: flex;
+    gap: 6px;
+  }
+
+  .pill {
+    border: 1px solid #e7e5e4;
+    background: #fafaf9;
+    border-radius: 999px;
+    padding: 2px 8px;
+    font-size: 10.5px;
+    font-weight: 600;
+    color: #78716c;
+    cursor: pointer;
+  }
+
+  .pill.active {
+    background: #ff7a2e;
+    color: #ffffff;
+    border-color: #ea580c;
+  }
+
+  .input-card {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    background: #fafaf9;
+    border: 1px solid #e7e5e4;
+    border-radius: 12px;
+    padding: 4px 8px;
+  }
+
+  .clean-input {
+    flex: 1;
+    border: none;
+    background: transparent;
+    font-size: 12px;
+    color: #292524;
+    outline: none;
+  }
+
+  .input-actions {
+    display: flex;
+    gap: 4px;
+    align-items: center;
+  }
+
+  .type-toggle {
+    border: 1px solid #e7e5e4;
+    background: #ffffff;
+    border-radius: 6px;
+    padding: 2px 6px;
+    font-size: 10px;
+    font-weight: 600;
+    cursor: pointer;
+    color: #57534e;
+  }
+
+  .type-toggle.is-idea {
+    background: #fef08a;
+    border-color: #facc15;
+    color: #854d0e;
+  }
+
+  .btn-sm {
+    border: none;
+    background: #ff7a2e;
+    color: #ffffff;
+    border-radius: 8px;
+    padding: 4px 8px;
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+
+  .btn-sm.primary {
+    background: #ff7a2e;
+  }
+
+  .items-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    max-height: 180px;
+    overflow-y: auto;
+  }
+
+  .empty-state {
+    text-align: center;
+    font-size: 11px;
+    color: #a8a29e;
+    padding: 14px 8px;
+  }
+
+  .item-card {
+    background: #ffffff;
+    border: 1px solid #e7e5e4;
+    border-radius: 10px;
+    padding: 6px 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .item-card.idea-card {
+    border-left: 3px solid #facc15;
+    background: #fffdf5;
+  }
+
+  .item-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .category-tag {
+    font-size: 9.5px;
+    font-weight: 700;
+    color: #78716c;
+  }
+
+  .del-btn {
+    border: none;
+    background: transparent;
+    font-size: 10px;
+    color: #a8a29e;
+    cursor: pointer;
+  }
+
+  .del-btn:hover {
+    color: #ef4444;
+  }
+
+  .item-content {
+    margin: 0;
+    font-size: 11.5px;
+    color: #292524;
+    line-height: 1.35;
+    word-break: break-word;
+  }
+
+  .task-summary-row {
+    display: flex;
+    justify-content: space-between;
+    font-size: 10.5px;
+    color: #78716c;
+  }
+
+  .link-btn {
+    border: none;
+    background: transparent;
+    color: #ff7a2e;
+    font-size: 10.5px;
+    font-weight: 600;
+    cursor: pointer;
+    padding: 0;
+  }
+
+  .task-card {
+    background: #ffffff;
+    border: 1px solid #e7e5e4;
+    border-radius: 10px;
+    padding: 6px 8px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .task-card.done {
+    opacity: 0.6;
+    background: #f5f5f4;
+  }
+
+  .task-checkbox-label {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    cursor: pointer;
+    flex: 1;
+  }
+
+  .task-text {
+    font-size: 11.5px;
+    color: #292524;
+  }
+
+  .task-card.done .task-text {
+    text-decoration: line-through;
+    color: #78716c;
+  }
+
+  /* Wellness */
+  .wellness-card {
+    background: #ffffff;
+    border: 1px solid #e7e5e4;
+    border-radius: 12px;
+    padding: 8px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .card-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .card-title {
+    font-size: 11.5px;
+    font-weight: 700;
+    color: #292524;
+  }
+
+  .card-count {
+    font-size: 10px;
+    font-family: ui-monospace, monospace;
+    font-weight: 600;
+    color: #3b82f6;
+  }
+
+  .glasses-row {
+    display: flex;
+    gap: 4px;
+    font-size: 15px;
+  }
+
+  .glass-icon.filled {
+    animation: popIn 0.2s ease;
+  }
+
+  .card-actions {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-top: 2px;
+  }
+
+  .btn-action {
+    border: none;
+    border-radius: 8px;
+    padding: 5px 10px;
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.15s ease;
+  }
+
+  .water-btn {
+    background: #3b82f6;
+    color: #ffffff;
+  }
+
+  .water-btn:hover {
+    background: #2563eb;
+  }
+
+  .stretch-btn {
+    background: #10b981;
+    color: #ffffff;
+    width: 100%;
+  }
+
+  .stretch-btn:hover {
+    background: #059669;
+  }
+
+  .wellness-tip {
+    margin: 0;
+    font-size: 11px;
+    color: #78716c;
+    line-height: 1.35;
+  }
+
+  .badge-pill {
+    font-size: 9.5px;
+    background: #f0fdf4;
+    color: #16a34a;
+    padding: 1px 6px;
+    border-radius: 999px;
+    font-weight: 600;
+  }
+
+  .btn-link {
+    border: none;
+    background: transparent;
+    font-size: 10.5px;
+    color: #78716c;
+    cursor: pointer;
+  }
+
+  .btn-link:hover {
+    color: #ff7a2e;
+  }
+
+  /* Ideation */
+  .ideate-hero {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 4px 0;
+  }
+
+  .ideate-icon {
+    font-size: 22px;
+  }
+
+  .ideate-desc {
+    margin: 0;
+    font-size: 11.5px;
+    color: #57534e;
+  }
+
+  .spark-result-card {
+    background: #fffdf5;
+    border: 1px solid #fef08a;
+    border-radius: 12px;
+    padding: 8px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .spark-label {
+    font-size: 10px;
+    font-weight: 700;
+    color: #ca8a04;
+  }
+
+  .spark-text {
+    margin: 0;
+    font-size: 12px;
+    font-weight: 500;
+    color: #292524;
+    line-height: 1.4;
+  }
+
+  .spark-actions {
+    display: flex;
+    gap: 6px;
+  }
+
+  .prompt-chips {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .chip-label {
+    font-size: 10px;
+    color: #a8a29e;
+    font-weight: 600;
+  }
+
+  .prompt-chip {
+    text-align: left;
+    border: 1px solid #e7e5e4;
+    background: #fafaf9;
+    border-radius: 8px;
+    padding: 4px 8px;
+    font-size: 10.5px;
+    color: #57534e;
+    cursor: pointer;
+    transition: all 0.15s ease;
+  }
+
+  .prompt-chip:hover {
+    border-color: #facc15;
+    background: #fffdf5;
+    color: #854d0e;
+  }
+
+  /* Mood Tab */
+  .mood-tab-header {
+    text-align: center;
+  }
+
+  .tab-badge {
+    font-size: 9.5px;
+    font-weight: 700;
+    text-transform: uppercase;
+    color: #ea580c;
+    background: #fff0e6;
+    display: inline-block;
+    padding: 1px 8px;
+    border-radius: 999px;
+  }
+
+  .mood-tab-title {
+    margin: 4px 0 2px 0;
+    font-size: 13.5px;
+    color: #292524;
+  }
+
+  .mood-tab-subtitle {
+    margin: 0 0 8px 0;
+    font-size: 11px;
+    color: #78716c;
+  }
+
+  .mood-pill-grid {
+    display: grid;
+    grid-template-columns: repeat(5, 1fr);
+    gap: 4px;
+  }
+
+  .mood-select-pill {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    border: 1px solid #e7e5e4;
+    background: #fafaf9;
+    border-radius: 10px;
+    padding: 6px 2px;
+    font-size: 10px;
+    font-weight: 600;
+    cursor: pointer;
+    color: #44403c;
+    transition: all 0.15s ease;
+  }
+
+  .mood-select-pill:hover,
+  .mood-select-pill.active {
+    border-color: #ff7a2e;
+    background: #fff0e6;
+    color: #ea580c;
+  }
+
+  .journal-history-box {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    margin-top: 4px;
+  }
+
+  .journal-hdr {
+    font-size: 10px;
+    font-weight: 700;
+    color: #a8a29e;
+    text-transform: uppercase;
+  }
+
+  .journal-card {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    background: #fafaf9;
+    border: 1px solid #f0eeec;
+    border-radius: 8px;
+    padding: 5px 8px;
+  }
+
+  .j-emoji {
+    font-size: 15px;
+  }
+
+  .j-body {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .j-top {
+    display: flex;
+    justify-content: space-between;
+    font-size: 10.5px;
+    color: #292524;
+  }
+
+  .j-date {
+    font-size: 9.5px;
+    color: #a8a29e;
+  }
+
+  .j-note {
+    margin: 2px 0 0 0;
+    font-size: 10.5px;
+    color: #78716c;
+    font-style: italic;
+  }
+
+  /* Settings */
+  .settings-pane {
+    gap: 8px;
+  }
+
+  .setting-group {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .setting-label {
+    font-size: 10.5px;
+    font-weight: 600;
+    color: #57534e;
+  }
+
+  .setting-input {
+    border: 1px solid #e7e5e4;
+    background: #fafaf9;
+    border-radius: 8px;
+    padding: 5px 8px;
+    font-size: 11.5px;
+    color: #292524;
+    outline: none;
+  }
+
+  .setting-input:focus {
+    border-color: #ff7a2e;
+  }
+
+  .setting-toggle-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 4px 0;
+  }
+
+  .settings-actions {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-top: 6px;
+  }
+
+  .btn-save {
+    border: none;
+    background: #ff7a2e;
+    color: #ffffff;
+    font-size: 11px;
+    font-weight: 700;
+    padding: 5px 14px;
+    border-radius: 999px;
+    cursor: pointer;
+  }
+
+  .lm-status-card {
+    background: #fdfaf7;
+    border: 1px solid #fed7aa;
+    border-radius: 12px;
+    padding: 10px;
+    margin-top: 4px;
+  }
+
+  .status-badge {
+    font-size: 10px;
+    font-weight: 700;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: #e5e7eb;
+    color: #4b5563;
+  }
+
+  .status-badge.online {
+    background: #dcfce7;
+    color: #15803d;
+  }
+
+  .status-badge.offline {
+    background: #fee2e2;
+    color: #b91c1c;
+  }
+
+  .ping-output-box {
+    margin-top: 8px;
+    background: #ffffff;
+    border: 1px solid #fed7aa;
+    border-radius: 8px;
+    padding: 6px 8px;
+    max-height: 80px;
+    overflow-y: auto;
+  }
+
+  .ping-output-box pre {
+    margin: 0;
+    font-family: inherit;
+    font-size: 10.5px;
+    color: #374151;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+</style>

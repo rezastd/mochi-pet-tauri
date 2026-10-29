@@ -1,0 +1,120 @@
+<script lang="ts">
+  /** Character picker: Mochi dumpling vs. semi-realistic anime girl. */
+  import { createEventDispatcher } from 'svelte';
+  import type { AvatarType } from '../lib/profile';
+
+  export let value: AvatarType = 'mochi';
+
+  const dispatch = createEventDispatcher<{ change: AvatarType }>();
+
+  const OPTIONS: Array<{ id: AvatarType; label: string; desc: string }> = [
+    { id: 'mochi', label: 'Mochi', desc: 'Squishy dumpling buddy' },
+    { id: 'anime', label: 'Anime Girl', desc: 'Realistic anime companion' },
+  ];
+
+  function choose(id: AvatarType) {
+    value = id;
+    dispatch('change', id);
+  }
+</script>
+
+<div class="avatar-picker" role="radiogroup" aria-label="Choose companion character">
+  {#each OPTIONS as opt (opt.id)}
+    <button
+      type="button"
+      class="avatar-card"
+      class:selected={value === opt.id}
+      role="radio"
+      aria-checked={value === opt.id}
+      on:click={() => choose(opt.id)}
+    >
+      <div class="thumb">
+        {#if opt.id === 'anime'}
+          <img src="/avatars/anime/idle.png" alt="Anime girl" draggable="false" />
+        {:else}
+          <svg viewBox="0 0 160 140" xmlns="http://www.w3.org/2000/svg">
+            <path d="M 30,85 C 20,45 55,20 80,20 C 105,20 140,45 130,85 C 125,115 105,125 80,125 C 55,125 35,115 30,85 Z" fill="#fff5ed" stroke="#f0d5c0" stroke-width="3" />
+            <ellipse cx="46" cy="84" rx="8" ry="5.5" fill="#ffb4a2" opacity="0.75" />
+            <ellipse cx="114" cy="84" rx="8" ry="5.5" fill="#ffb4a2" opacity="0.75" />
+            <path d="M 52,73 Q 58,66 64,73" fill="none" stroke="#3d302f" stroke-width="3.2" stroke-linecap="round" />
+            <path d="M 96,73 Q 102,66 108,73" fill="none" stroke="#3d302f" stroke-width="3.2" stroke-linecap="round" />
+            <path d="M 75,81 Q 77.5,84 80,81 Q 82.5,84 85,81" fill="none" stroke="#3d302f" stroke-width="2" stroke-linecap="round" />
+          </svg>
+        {/if}
+      </div>
+      <span class="label">{opt.label}</span>
+      <span class="desc">{opt.desc}</span>
+    </button>
+  {/each}
+</div>
+
+<style>
+  .avatar-picker {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+    width: 100%;
+  }
+
+  .avatar-card {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 3px;
+    padding: 10px 6px 8px;
+    border-radius: 14px;
+    border: 2px solid rgba(0, 0, 0, 0.08);
+    background: rgba(255, 255, 255, 0.85);
+    cursor: pointer;
+    transition: all 0.18s ease;
+    font-family: inherit;
+  }
+
+  .avatar-card:hover {
+    transform: translateY(-2px);
+    box-shadow: 0 6px 14px rgba(0, 0, 0, 0.08);
+  }
+
+  .avatar-card.selected {
+    border-color: #ff7aa8;
+    background: #fff4f8;
+    box-shadow: 0 6px 16px rgba(255, 122, 168, 0.25);
+  }
+
+  .thumb {
+    width: 64px;
+    height: 64px;
+    border-radius: 50%;
+    overflow: hidden;
+    background: #fff;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border: 2px solid #ffe1ec;
+  }
+
+  .thumb img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    object-position: 50% 6%;
+    transform: scale(2.2);
+    transform-origin: 50% 12%;
+  }
+
+  .thumb svg {
+    width: 90%;
+    height: 90%;
+  }
+
+  .label {
+    font-size: 13px;
+    font-weight: 700;
+    color: #3d302f;
+  }
+
+  .desc {
+    font-size: 10px;
+    color: #8a7d78;
+  }
+</style>

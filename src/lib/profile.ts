@@ -1,0 +1,86 @@
+import { writable, get } from 'svelte/store';
+
+/** Which companion character is rendered on the desktop. */
+export type AvatarType = 'mochi' | 'anime';
+
+export interface UserProfile {
+  petName: string;
+  userName: string;
+  onboardingCompleted: boolean;
+  waterReminderMinutes: number;
+  stretchReminderMinutes: number;
+  remindersEnabled: boolean;
+  theme: 'cozy' | 'matcha' | 'sakura';
+  avatar: AvatarType;
+}
+
+const STORAGE_KEY = 'mochi_user_profile_v1';
+
+const defaultProfile: UserProfile = {
+  petName: 'Mochi',
+  userName: 'Friend',
+  onboardingCompleted: false,
+  waterReminderMinutes: 45,
+  stretchReminderMinutes: 60,
+  remindersEnabled: true,
+  theme: 'cozy',
+  avatar: 'mochi',
+};
+
+function loadProfile(): UserProfile {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (raw) {
+      return { ...defaultProfile, ...JSON.parse(raw) };
+    }
+  } catch (err) {
+    console.warn('Failed to load user profile:', err);
+  }
+  return defaultProfile;
+}
+
+function saveProfileToStorage(profile: UserProfile) {
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(profile));
+  } catch (err) {
+    console.warn('Failed to save user profile:', err);
+  }
+}
+
+function createProfileStore() {
+  const { subscribe, set, update } = writable<UserProfile>(loadProfile());
+
+  return {
+    subscribe,
+    completeOnboarding: (petName: string, userName: string, avatar?: AvatarType) => {
+      update((prev) => {
+        const next: UserProfile = {
+          ...prev,
+          petName: petName.trim() || 'Mochi',
+          userName: userName.trim() || 'Friend',
+          avatar: avatar ?? prev.avatar,
+          onboardingCompleted: true,
+        };
+        saveProfileToStorage(next);
+        return next;
+      });
+    },
+    updateProfile: (partial: Partial<UserProfile>) => {
+      update((prev) => {
+        const next: UserProfile = { ...prev, ...partial };
+        saveProfileToStorage(next);
+        return next;
+      });
+    },
+    resetOnboarding: () => {
+      update((prev) => {
+        const next: UserProfile = { ...prev, onboardingCompleted: false };
+        saveProfileToStorage(next);
+        return next;
+      });
+    },
+    getSnapshot: () => get({ subscribe }),
+  };
+}
+
+export const profileStore = createProfileStore();

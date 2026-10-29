@@ -1,0 +1,31 @@
+# Dependencies
+node_modules/
+.pnp
+.pnp.js
+
+# Production build outputs
+dist/
+build/
+
+# Tauri & Rust build artifacts
+src-tauri/target/
+**/*.rs.bk
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+env/
+venv/
+
+# Environment / OS
+.DS_Store
+*.local
+.env
+.env.*
+!.env.example
+
+# IDE
+.vscode/
+.idea/
