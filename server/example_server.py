@@ -21,6 +21,9 @@ import sys
 import time
 import urllib.error
 import urllib.request
+import urllib.parse
+import base64
+import html as html_lib
 from typing import Optional, Tuple, Dict, Any, List
 
 try:
@@ -139,7 +142,7 @@ def transcribe_float32_pcm(raw: bytes, sample_rate: int = 16000, pet_name: str =
     if model is None or not raw:
         return ""
     audio = np.frombuffer(raw, dtype=np.float32)
-    if audio.size < sample_rate * 0.35:  # < 350ms, too short to be a real utterance
+    if audio.size < sample_rate * 0.40:  # < 400ms, too short to be a real utterance
         return ""
     segments, _info = model.transcribe(
         audio,
@@ -150,7 +153,7 @@ def transcribe_float32_pcm(raw: bytes, sample_rate: int = 16000, pet_name: str =
         # Bias recognition toward the companion's name ("Matcha" not "Macha")
         initial_prompt=f"Hey {pet_name}! Talking to my companion {pet_name}." if pet_name else None,
     )
-    parts = [s.text.strip() for s in segments if getattr(s, "no_speech_prob", 0.0) < 0.6]
+    parts = [s.text.strip() for s in segments if getattr(s, "no_speech_prob", 0.0) < 0.50]
     text = " ".join(p for p in parts if p).strip()
     if text.lower().strip(" .!?") in _WHISPER_JUNK:
         return ""
@@ -202,12 +205,14 @@ def fix_self_addressing(text: str, pet_name: str, user_name: str) -> str:
     return text
 
 def extract_actions_and_clean(content: str, user_name: str, pet_name: str) -> Tuple[str, Optional[Dict[str, Any]], str]:
-    """Extracts [ACTION: name {...}] tags from model output and guarantees clean, cute dialogue."""
+    """Extracts [ACTION: name {...}] or [ADD_TASK ...] tags from model output and guarantees clean, cute dialogue."""
     target_user = safe_user_name(user_name, pet_name)
     action = None
+
+    # 1. Standard [ACTION: name {json}]
     action_match = re.search(r"\[ACTION:\s*([a-zA-Z0-9_]+)(?:\s+([\s\S]*?))?\]", content)
     if action_match:
-        act_name = action_match.group(1)
+        act_name = action_match.group(1).lower()
         raw_json = action_match.group(2)
         act_data = {}
         if raw_json:
@@ -219,9 +224,23 @@ def extract_actions_and_clean(content: str, user_name: str, pet_name: str) -> Tu
                 if m_match:
                     act_data["mood"] = m_match.group(1)
         action = {"action": act_name, "data": act_data}
+    else:
+        # 2. Check for small-model variant tags: [SEARCH "..."], [WEB_SEARCH: "..."], [ADD_TASK "..."]
+        search_match = re.search(r"\[(?:SEARCH|WEB_SEARCH):?\s*[\"']?([\s\S]*?)[\"']?\]", content, re.IGNORECASE)
+        if search_match:
+            action = {"action": "web_search", "data": {"query": search_match.group(1).strip()}}
+        else:
+            task_match = re.search(r"\[ADD_TASK:?\s*[\"']?([\s\S]*?)[\"']?\]", content, re.IGNORECASE)
+            if task_match:
+                task_text = task_match.group(1).strip()
+                # If model mistakenly formatted a search query as a task (e.g. "Find fancy restaurants in Bogor")
+                if re.match(r"^(?:find|search|look up|check|browse|recommend)\s+", task_text, re.IGNORECASE):
+                    action = {"action": "web_search", "data": {"query": task_text}}
+                else:
+                    action = {"action": "add_task", "data": {"text": task_text}}
 
-    # Clean out any [ACTION: ...] tags from spoken text
-    clean_text = re.sub(r"\[ACTION:[\s\S]*?\]", "", content).strip()
+    # Clean out ANY bracket tags like [ACTION: ...], [ADD_TASK ...], [SEARCH ...] from spoken text
+    clean_text = re.sub(r"\[(?:ACTION|[A-Z_]+):?[\s\S]*?\]", "", content).strip()
     clean_text = clean_text.strip("*_`~\"' ")
     clean_text = fix_self_addressing(clean_text, pet_name, target_user)
 
@@ -239,6 +258,10 @@ def extract_actions_and_clean(content: str, user_name: str, pet_name: str) -> Tu
                 clean_text = f"Added that to your to-dos, {target_user}! ✅"
             elif act == "save_idea":
                 clean_text = f"Loved that idea! Saved it to your Ideas list, {target_user}! 💡"
+            elif act == "web_search":
+                clean_text = f"Searching the web for you, {target_user}! 🌐"
+            elif act == "web_fetch":
+                clean_text = f"Reading that page for you, {target_user}! 🌐"
             else:
                 clean_text = f"{pet_name} is right here with you, {target_user}! 🍡"
         else:
@@ -285,6 +308,9 @@ def query_lm_studio_sync(
         f"   - Log stretch: [ACTION: log_stretch]\n"
         f"   - Save an idea: [ACTION: save_idea {{\"content\": \"...\"}}]\n"
         f"   - Log mood / wrap up work: [ACTION: log_mood {{\"mood\": \"great|calm|tired|stressed|overwhelmed\", \"note\": \"...\"}}]\n"
+        f"   - Search internet/web: [ACTION: web_search {{\"query\": \"...\"}}]\n"
+        f"   - Fetch / read a webpage: [ACTION: web_fetch {{\"url\": \"...\"}}]\n"
+        f"4. SEARCH VS TASKS: When {target_user} asks to find information, places, restaurants, news, facts, or questions needing web knowledge (e.g. 'find me fancy restaurant in bogor'), you MUST search the internet: [ACTION: web_search {{\"query\": \"<search query>\"}}]. NEVER output [ADD_TASK ...] for questions, searches, or place/restaurant requests!\n"
     )
 
     messages = [
@@ -607,6 +633,166 @@ async def api_chat(payload: dict):
         "mood": "happy",
         "source": "fallback",
     }
+
+def decode_bing_url_py(raw_url: str) -> str:
+    try:
+        clean_url = raw_url.replace("&amp;", "&")
+        parsed = urllib.parse.urlparse(clean_url)
+        qs = urllib.parse.parse_qs(parsed.query)
+        u_val = qs.get("u", [""])[0]
+        if u_val.startswith("a1"):
+            b64 = u_val[2:]
+            b64 += "=" * (-len(b64) % 4)
+            return base64.urlsafe_b64decode(b64).decode("utf-8", errors="ignore")
+    except Exception:
+        pass
+    return raw_url
+
+def search_bing_py(query: str, max_results: int = 5) -> List[Dict[str, str]]:
+    results = []
+    try:
+        encoded = urllib.parse.quote(query.strip())
+        url = f"https://www.bing.com/search?q={encoded}&setlang=en"
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+                "Accept-Language": "en-US,en;q=0.9",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=10.0) as resp:
+            content = resp.read().decode("utf-8", errors="ignore")
+            items = re.findall(r'<li class="b_algo"[^>]*>(.*?)</li>', content, re.DOTALL)
+            for item in items:
+                if len(results) >= max_results:
+                    break
+                tm = re.search(r'<h2><a[^>]+href="([^"]+)"[^>]*>(.*?)</a></h2>', item)
+                sm = re.search(r'<div class="b_caption"><p[^>]*>(.*?)</p>', item)
+                if tm:
+                    raw_href = tm.group(1)
+                    clean_link = decode_bing_url_py(raw_href)
+                    clean_title = html_lib.unescape(re.sub(r'<[^>]+>', '', tm.group(2))).strip()
+                    clean_snippet = html_lib.unescape(re.sub(r'<[^>]+>', '', sm.group(1))).strip() if sm else ""
+                    if clean_title:
+                        results.append({
+                            "title": clean_title,
+                            "url": clean_link,
+                            "snippet": clean_snippet,
+                        })
+    except Exception as e:
+        print(f"[Mochi Server] Bing search error: {e}")
+    return results
+
+def check_weather_py(city: str) -> Optional[Dict[str, str]]:
+    try:
+        clean_city = city.strip()
+        if not clean_city:
+            return None
+        encoded = urllib.parse.quote(clean_city)
+        url = f"https://wttr.in/{encoded}?format=%l:+%C+%t+(Humidity:+%h,+Wind:+%w)"
+        req = urllib.request.Request(url, headers={"User-Agent": "curl/7.68.0"})
+        with urllib.request.urlopen(req, timeout=5.0) as resp:
+            text = resp.read().decode("utf-8", errors="ignore").strip()
+            if text and "Unknown location" not in text and "<html" not in text:
+                return {
+                    "title": f"Live Weather for {clean_city}",
+                    "url": f"https://wttr.in/{encoded}",
+                    "snippet": text,
+                }
+    except Exception:
+        pass
+    return None
+
+def search_wikipedia_py(query: str, max_results: int = 5) -> List[Dict[str, str]]:
+    results = []
+    try:
+        encoded = urllib.parse.quote(query.strip())
+        url = f"https://en.wikipedia.org/w/api.php?action=opensearch&search={encoded}&limit={max_results}&namespace=0&format=json"
+        req = urllib.request.Request(url, headers={"User-Agent": "MochiCompanion/1.0"})
+        with urllib.request.urlopen(req, timeout=6.0) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            if isinstance(data, list) and len(data) >= 4:
+                titles = data[1] or []
+                snippets = data[2] or []
+                links = data[3] or []
+                for i in range(min(len(titles), len(links))):
+                    results.append({
+                        "title": titles[i],
+                        "url": links[i],
+                        "snippet": snippets[i] if i < len(snippets) else "",
+                    })
+    except Exception:
+        pass
+    return results
+
+def fetch_web_page_py(url: str, max_chars: int = 3500) -> Dict[str, Any]:
+    try:
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=12.0) as resp:
+            raw_html = resp.read().decode("utf-8", errors="ignore")
+            title_m = re.search(r"(?is)<title[^>]*>(.*?)</title>", raw_html)
+            title = html_lib.unescape(title_m.group(1)).strip() if title_m else url
+
+            no_scripts = re.sub(r"(?is)<(script|style|noscript|svg|header|footer|nav|aside)[^>]*>.*?</\1>", " ", raw_html)
+            with_breaks = re.sub(r"(?i)<(br|p|div|h[1-6]|li|tr)[^>]*>", "\n", no_scripts)
+            no_tags = re.sub(r"<[^>]+>", " ", with_breaks)
+            decoded = html_lib.unescape(no_tags)
+
+            s1 = re.sub(r"[ \t]+", " ", decoded)
+            clean_text = re.sub(r"\n\s*\n+", "\n", s1).strip()
+
+            if len(clean_text) > max_chars:
+                clean_text = clean_text[:max_chars] + "... [content truncated]"
+
+            return {
+                "url": url,
+                "title": title,
+                "content": clean_text,
+                "length": len(clean_text),
+                "status": 200,
+            }
+    except Exception as e:
+        return {
+            "url": url,
+            "title": url,
+            "content": f"Failed to fetch {url}: {e}",
+            "length": 0,
+            "status": 500,
+        }
+
+@app.post("/api/web/search")
+async def api_web_search(payload: dict):
+    query = (payload.get("query") or "").strip()
+    max_results = payload.get("max_results") or 5
+    if not query:
+        return {"query": "", "results": [], "source": "none"}
+
+    lower = query.lower()
+    if lower.startswith("weather in ") or lower.startswith("weather "):
+        city = query.replace("weather in ", "").replace("weather ", "").strip()
+        w = check_weather_py(city)
+        if w:
+            return {"query": query, "results": [w], "source": "weather"}
+
+    results = search_bing_py(query, max_results)
+    if results:
+        return {"query": query, "results": results, "source": "bing"}
+
+    wiki = search_wikipedia_py(query, max_results)
+    return {"query": query, "results": wiki, "source": "wikipedia"}
+
+@app.post("/api/web/fetch")
+async def api_web_fetch(payload: dict):
+    url = (payload.get("url") or "").strip()
+    max_chars = payload.get("max_chars") or 3500
+    if not url:
+        return {"url": "", "title": "", "content": "No URL provided", "length": 0, "status": 400}
+    return fetch_web_page_py(url, max_chars)
 
 @app.get("/health")
 def health():

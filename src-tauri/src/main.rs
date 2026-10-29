@@ -28,9 +28,9 @@ fn show_pet_window_internal(app: &tauri::AppHandle) {
             let size = monitor.size();
             let scale = monitor.scale_factor();
             let win_w = 360.0 * scale;
-            let win_h = 460.0 * scale;
+            let win_h = 520.0 * scale;
             let pad_x = 40.0 * scale;
-            let pad_y = 80.0 * scale;
+            let pad_y = 60.0 * scale;
             let pos = tauri::PhysicalPosition {
                 x: (size.width as f64 - win_w - pad_x).max(0.0) as i32,
                 y: (size.height as f64 - win_h - pad_y).max(0.0) as i32,
@@ -52,6 +52,32 @@ async fn hide_pet_window(app: tauri::AppHandle) {
     if let Some(win) = app.get_webview_window("pet") {
         let _ = win.hide();
     }
+}
+
+#[derive(Clone, serde::Serialize)]
+struct CursorRelative {
+    /// Cursor position relative to the pet window's top-left, in logical (CSS) pixels.
+    x: f64,
+    y: f64,
+    /// Pet window inner size in logical pixels.
+    width: f64,
+    height: f64,
+}
+
+/// Global desktop cursor position relative to the pet window.
+/// Lets the 3D companion turn toward the cursor even when it is outside the window.
+#[tauri::command]
+fn get_cursor_relative(window: tauri::WebviewWindow) -> Result<CursorRelative, String> {
+    let scale = window.scale_factor().map_err(|e| e.to_string())?;
+    let cursor = window.cursor_position().map_err(|e| e.to_string())?;
+    let pos = window.inner_position().map_err(|e| e.to_string())?;
+    let size = window.inner_size().map_err(|e| e.to_string())?;
+    Ok(CursorRelative {
+        x: (cursor.x - pos.x as f64) / scale,
+        y: (cursor.y - pos.y as f64) / scale,
+        width: size.width as f64 / scale,
+        height: size.height as f64 / scale,
+    })
 }
 
 #[tauri::command]
@@ -203,6 +229,418 @@ async fn lm_studio_chat(
     Ok(body)
 }
 
+// ---------------------------------------------------------------------------
+// Web Search & Web Fetch (Internet Access for Mochi Companion)
+// ---------------------------------------------------------------------------
+
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
+pub struct SearchResultItem {
+    pub title: String,
+    pub url: String,
+    pub snippet: String,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
+pub struct SearchResponse {
+    pub query: String,
+    pub results: Vec<SearchResultItem>,
+    pub source: String,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
+pub struct WebFetchResult {
+    pub url: String,
+    pub title: String,
+    pub content: String,
+    pub length: usize,
+    pub status: u16,
+}
+
+fn decode_html_entities(input: &str) -> String {
+    let mut s = input
+        .replace("&quot;", "\"")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&apos;", "'")
+        .replace("&#39;", "'")
+        .replace("&nbsp;", " ")
+        .replace("&ndash;", "–")
+        .replace("&mdash;", "—")
+        .replace("&hellip;", "…");
+
+    let re_num = regex::Regex::new(r"&#(\d+);").unwrap();
+    s = re_num
+        .replace_all(&s, |caps: &regex::Captures| {
+            if let Ok(code) = caps[1].parse::<u32>() {
+                if let Some(ch) = char::from_u32(code) {
+                    return ch.to_string();
+                }
+            }
+            caps[0].to_string()
+        })
+        .to_string();
+
+    let re_hex = regex::Regex::new(r"(?i)&#x([0-9a-f]+);").unwrap();
+    s = re_hex
+        .replace_all(&s, |caps: &regex::Captures| {
+            if let Ok(code) = u32::from_str_radix(&caps[1], 16) {
+                if let Some(ch) = char::from_u32(code) {
+                    return ch.to_string();
+                }
+            }
+            caps[0].to_string()
+        })
+        .to_string();
+
+    s
+}
+
+fn html_to_clean_text(html: &str, max_chars: usize) -> (String, String) {
+    let re_title = regex::Regex::new(r"(?is)<title[^>]*>(.*?)</title>").unwrap();
+    let title = if let Some(cap) = re_title.captures(html) {
+        decode_html_entities(&cap[1]).trim().to_string()
+    } else {
+        "".to_string()
+    };
+
+    let re_remove = regex::Regex::new(r"(?is)<(script|style|noscript|svg|header|footer|nav|aside)[^>]*>[\s\S]*?</(script|style|noscript|svg|header|footer|nav|aside)>").unwrap();
+    let no_scripts = re_remove.replace_all(html, " ");
+
+    let re_blocks = regex::Regex::new(r"(?i)<(br|p|div|h[1-6]|li|tr)[^>]*>").unwrap();
+    let with_breaks = re_blocks.replace_all(&no_scripts, "\n");
+
+    let re_tags = regex::Regex::new(r"<[^>]+>").unwrap();
+    let no_tags = re_tags.replace_all(&with_breaks, " ");
+
+    let decoded = decode_html_entities(&no_tags);
+
+    let re_spaces = regex::Regex::new(r"[ \t]+").unwrap();
+    let s1 = re_spaces.replace_all(&decoded, " ");
+    let re_newlines = regex::Regex::new(r"\n\s*\n+").unwrap();
+    let mut clean_text = re_newlines.replace_all(&s1, "\n").trim().to_string();
+
+    if clean_text.chars().count() > max_chars {
+        let truncated: String = clean_text.chars().take(max_chars).collect();
+        clean_text = format!("{}... [content truncated]", truncated);
+    }
+
+    (title, clean_text)
+}
+
+fn decode_bing_url(raw_url: &str) -> String {
+    if let Ok(parsed) = url::Url::parse(raw_url) {
+        for (k, v) in parsed.query_pairs() {
+            if k == "u" && v.starts_with("a1") {
+                let b64_str = &v[2..];
+                use base64::Engine;
+                let engine = base64::engine::general_purpose::URL_SAFE;
+                let mut padded = b64_str.to_string();
+                while padded.len() % 4 != 0 {
+                    padded.push('=');
+                }
+                if let Ok(decoded_bytes) = engine.decode(&padded) {
+                    if let Ok(decoded_str) = String::from_utf8(decoded_bytes) {
+                        return decoded_str;
+                    }
+                }
+            }
+        }
+    }
+    raw_url.to_string()
+}
+
+fn search_bing_html(query: &str, max_results: usize) -> Result<Vec<SearchResultItem>, String> {
+    let encoded_query = url::form_urlencoded::byte_serialize(query.as_bytes()).collect::<String>();
+    let url = format!("https://www.bing.com/search?q={}&setlang=en", encoded_query);
+
+    let output = std::process::Command::new("curl")
+        .arg("-s")
+        .arg("-L")
+        .arg("--max-time")
+        .arg("10")
+        .arg("-A")
+        .arg("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+        .arg("-H")
+        .arg("Accept-Language: en-US,en;q=0.9")
+        .arg(&url)
+        .output()
+        .map_err(|e| e.to_string())?;
+
+    if !output.status.success() {
+        return Err("Curl request to search engine failed".to_string());
+    }
+
+    let body = String::from_utf8_lossy(&output.stdout).to_string();
+
+    let re_algo = regex::Regex::new(r"(?is)<li class=\x22b_algo\x22[^>]*>(.*?)</li>").unwrap();
+    let re_h2 = regex::Regex::new(r#"(?is)<h2><a[^>]+href="([^"]+)"[^>]*>(.*?)</a></h2>"#).unwrap();
+    let re_caption = regex::Regex::new(r#"(?is)<div class="b_caption"><p[^>]*>(.*?)</p>"#).unwrap();
+    let re_strip = regex::Regex::new(r"<[^>]+>").unwrap();
+
+    let mut results = Vec::new();
+    for cap in re_algo.captures_iter(&body) {
+        if results.len() >= max_results {
+            break;
+        }
+        let block = &cap[1];
+        if let Some(h2_cap) = re_h2.captures(block) {
+            let raw_link = &h2_cap[1];
+            let unescaped_link = decode_html_entities(raw_link);
+            let clean_link = decode_bing_url(&unescaped_link);
+            let raw_title = &h2_cap[2];
+            let clean_title = decode_html_entities(&re_strip.replace_all(raw_title, ""));
+
+            let clean_snippet = if let Some(cap_c) = re_caption.captures(block) {
+                decode_html_entities(&re_strip.replace_all(&cap_c[1], ""))
+            } else {
+                "".to_string()
+            };
+
+            if !clean_title.trim().is_empty() {
+                results.push(SearchResultItem {
+                    title: clean_title.trim().to_string(),
+                    url: clean_link,
+                    snippet: clean_snippet.trim().to_string(),
+                });
+            }
+        }
+    }
+
+    Ok(results)
+}
+
+fn check_weather(city: &str) -> Option<SearchResultItem> {
+    let clean_city = city.trim();
+    if clean_city.is_empty() {
+        return None;
+    }
+    let encoded = url::form_urlencoded::byte_serialize(clean_city.as_bytes()).collect::<String>();
+    let url = format!("https://wttr.in/{}?format=%l:+%C+%t+(Humidity:+%h,+Wind:+%w)", encoded);
+    let output = std::process::Command::new("curl")
+        .arg("-s")
+        .arg("-L")
+        .arg("--max-time")
+        .arg("5")
+        .arg(&url)
+        .output()
+        .ok()?;
+    if output.status.success() {
+        let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if !text.is_empty() && !text.contains("Unknown location") && !text.contains("<html>") {
+            return Some(SearchResultItem {
+                title: format!("Live Weather for {}", clean_city),
+                url: format!("https://wttr.in/{}", encoded),
+                snippet: text,
+            });
+        }
+    }
+    None
+}
+
+fn search_wikipedia(query: &str, max_results: usize) -> Vec<SearchResultItem> {
+    let encoded = url::form_urlencoded::byte_serialize(query.as_bytes()).collect::<String>();
+    let url = format!(
+        "https://en.wikipedia.org/w/api.php?action=opensearch&search={}&limit={}&namespace=0&format=json",
+        encoded, max_results
+    );
+    let output = std::process::Command::new("curl")
+        .arg("-s")
+        .arg("-L")
+        .arg("--max-time")
+        .arg("6")
+        .arg("-A")
+        .arg("MochiDesktopCompanion/1.0")
+        .arg(&url)
+        .output();
+
+    let mut results = Vec::new();
+    if let Ok(out) = output {
+        if out.status.success() {
+            if let Ok(json_val) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+                if let Some(arr) = json_val.as_array() {
+                    let titles = arr.get(1).and_then(|v| v.as_array());
+                    let snippets = arr.get(2).and_then(|v| v.as_array());
+                    let links = arr.get(3).and_then(|v| v.as_array());
+                    if let (Some(t_arr), Some(s_arr), Some(l_arr)) = (titles, snippets, links) {
+                        for i in 0..t_arr.len() {
+                            let t = t_arr.get(i).and_then(|v| v.as_str()).unwrap_or("");
+                            let s = s_arr.get(i).and_then(|v| v.as_str()).unwrap_or("");
+                            let l = l_arr.get(i).and_then(|v| v.as_str()).unwrap_or("");
+                            if !t.is_empty() && !l.is_empty() {
+                                results.push(SearchResultItem {
+                                    title: t.to_string(),
+                                    url: l.to_string(),
+                                    snippet: s.to_string(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    results
+}
+
+fn search_tavily(api_key: &str, query: &str, max_results: usize) -> Result<Vec<SearchResultItem>, String> {
+    let payload = serde_json::json!({
+        "query": query,
+        "max_results": max_results,
+        "search_depth": "basic",
+        "include_answer": true
+    });
+    let payload_str = payload.to_string();
+
+    let output = std::process::Command::new("curl")
+        .arg("-s")
+        .arg("-X")
+        .arg("POST")
+        .arg("https://api.tavily.com/search")
+        .arg("-H")
+        .arg("Content-Type: application/json")
+        .arg("-H")
+        .arg(format!("Authorization: Bearer {}", api_key.trim()))
+        .arg("-d")
+        .arg(&payload_str)
+        .output()
+        .map_err(|e| e.to_string())?;
+
+    if !output.status.success() {
+        return Err("Tavily request failed".to_string());
+    }
+    let val: serde_json::Value = serde_json::from_slice(&output.stdout).map_err(|e| e.to_string())?;
+    let mut results = Vec::new();
+    if let Some(items) = val.get("results").and_then(|r| r.as_array()) {
+        for it in items {
+            let t = it.get("title").and_then(|v| v.as_str()).unwrap_or("");
+            let u = it.get("url").and_then(|v| v.as_str()).unwrap_or("");
+            let s = it.get("content").and_then(|v| v.as_str()).unwrap_or("");
+            results.push(SearchResultItem {
+                title: t.to_string(),
+                url: u.to_string(),
+                snippet: s.to_string(),
+            });
+        }
+    }
+    Ok(results)
+}
+
+#[tauri::command]
+async fn web_search(
+    query: String,
+    max_results: Option<usize>,
+    engine: Option<String>,
+    api_key: Option<String>,
+) -> Result<SearchResponse, String> {
+    let limit = max_results.unwrap_or(5);
+    let q_clean = query.trim();
+    if q_clean.is_empty() {
+        return Ok(SearchResponse {
+            query: query.clone(),
+            results: vec![],
+            source: "none".to_string(),
+        });
+    }
+
+    // 1. Weather check if query is weather-related
+    let q_lower = q_clean.to_lowercase();
+    if q_lower.starts_with("weather in ") || q_lower.starts_with("weather ") {
+        let city = q_clean
+            .trim_start_matches("weather in ")
+            .trim_start_matches("weather ")
+            .trim();
+        if let Some(w_item) = check_weather(city) {
+            return Ok(SearchResponse {
+                query: query.clone(),
+                results: vec![w_item],
+                source: "weather".to_string(),
+            });
+        }
+    }
+
+    // 2. If Tavily API Key is provided
+    if let Some(key) = api_key {
+        if !key.trim().is_empty() {
+            if let Ok(t_results) = search_tavily(&key, q_clean, limit) {
+                if !t_results.is_empty() {
+                    return Ok(SearchResponse {
+                        query: query.clone(),
+                        results: t_results,
+                        source: "tavily".to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    // 3. If engine explicitly requested wikipedia
+    if engine.as_deref() == Some("wikipedia") {
+        let wiki_items = search_wikipedia(q_clean, limit);
+        return Ok(SearchResponse {
+            query: query.clone(),
+            results: wiki_items,
+            source: "wikipedia".to_string(),
+        });
+    }
+
+    // 4. Default: Bing search
+    let bing_res = search_bing_html(q_clean, limit);
+    if let Ok(results) = bing_res {
+        if !results.is_empty() {
+            return Ok(SearchResponse {
+                query: query.clone(),
+                results,
+                source: "bing".to_string(),
+            });
+        }
+    }
+
+    // 5. Fallback to Wikipedia search if Bing returned 0 results
+    let wiki_items = search_wikipedia(q_clean, limit);
+    Ok(SearchResponse {
+        query: query.clone(),
+        results: wiki_items,
+        source: "wikipedia_fallback".to_string(),
+    })
+}
+
+#[tauri::command]
+async fn web_fetch(
+    url: String,
+    max_chars: Option<usize>,
+) -> Result<WebFetchResult, String> {
+    let limit = max_chars.unwrap_or(3500);
+    let output = std::process::Command::new("curl")
+        .arg("-s")
+        .arg("-L")
+        .arg("--max-time")
+        .arg("15")
+        .arg("-A")
+        .arg("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+        .arg(&url)
+        .output()
+        .map_err(|e| format!("Failed to fetch URL: {}", e))?;
+
+    let status = if output.status.success() { 200 } else { 500 };
+    let body = String::from_utf8_lossy(&output.stdout).to_string();
+    if body.trim().is_empty() {
+        return Err("Web page returned empty response".to_string());
+    }
+
+    let (title, content) = html_to_clean_text(&body, limit);
+    let clean_title = if title.is_empty() { url.clone() } else { title };
+    let len = content.chars().count();
+
+    Ok(WebFetchResult {
+        url,
+        title: clean_title,
+        content,
+        length: len,
+        status,
+    })
+}
+
 #[tauri::command]
 async fn start_idle_watcher(app: tauri::AppHandle, threshold_seconds: u64) {
     let last_pos = Arc::new(Mutex::new((0, 0)));
@@ -306,13 +744,57 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             show_pet_window,
             hide_pet_window,
+            get_cursor_relative,
             start_idle_watcher,
             speak_macos_native,
             stop_macos_native,
             get_macos_voices,
             lm_studio_models,
-            lm_studio_chat
+            lm_studio_chat,
+            web_search,
+            web_fetch
         ])
         .run(tauri::generate_context!())
         .expect("error running tauri app");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_html_cleaning() {
+        let html = "<html><head><title>Test Page</title><script>var x = 1;</script></head><body><h1>Hello &amp; Welcome!</h1><p>This is a paragraph &quot;with quotes&quot;.</p></body></html>";
+        let (title, text) = html_to_clean_text(html, 100);
+        assert_eq!(title, "Test Page");
+        assert!(text.contains("Hello & Welcome!"));
+        assert!(text.contains("with quotes"));
+        assert!(!text.contains("var x"));
+    }
+
+    #[test]
+    fn test_decode_bing_url() {
+        let raw = "https://www.bing.com/ck/a?!&&p=123&u=a1aHR0cHM6Ly9leGFtcGxlLmNvbQ&ntb=1";
+        let decoded = decode_bing_url(raw);
+        assert_eq!(decoded, "https://example.com");
+    }
+
+    #[tokio::test]
+    async fn test_live_search() {
+        let res = web_search("Rust programming language".to_string(), Some(3), None, None).await;
+        assert!(res.is_ok());
+        let val = res.unwrap();
+        assert!(!val.results.is_empty());
+        println!("Search results count: {}", val.results.len());
+        println!("Top result: {} -> {}", val.results[0].title, val.results[0].url);
+    }
+
+    #[tokio::test]
+    async fn test_live_fetch() {
+        let res = web_fetch("https://example.com".to_string(), Some(500)).await;
+        assert!(res.is_ok());
+        let val = res.unwrap();
+        assert_eq!(val.title, "Example Domain");
+        assert!(val.content.contains("Example Domain"));
+    }
 }

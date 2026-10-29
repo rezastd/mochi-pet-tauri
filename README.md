@@ -26,6 +26,11 @@ Lives in your menu bar / system tray, pops up when you're idle, listens with Sil
   - Spoken reminders when your timer rings: *"Hey Alex! Time for a fresh glass of water! 💧"*
   - Hands-free logging: Say *"I drank water"* or *"I stretched"*.
 - **💡 Ideation & Brainstorming Partner**: Speak your brainstorm topic out loud and Mochi bounces creative angles back and saves them to your Ideas list.
+- **🌐 Autonomous Internet Access & Web Search / Fetch**:
+  - **Live Web Search**: Ask *"Search the web for latest AI news"* or *"Look up quantum computing"* or *"What's the weather in Tokyo?"*. Mochi searches the live web, extracts fresh answers, and speaks the summary!
+  - **URL Reading & Web Fetch**: Paste or speak any link (e.g. *"Read page https://news.ycombinator.com"*). Mochi fetches the page, strips ads/scripts, and gives you key takeaways.
+  - **Zero Setup Required**: Built-in global search engine (no API keys required), with optional support for Wikipedia and Tavily API.
+  - **Dedicated Web Drawer**: Interactive tab with search bar, quick suggestion chips, live result links, and 1-click "Summarize with Mochi".
 - **👋 Interactive Onboarding**: Personalize your companion! Choose your companion's name and introduce yourself.
 - **⚡ Barge-In Interruption**: Interrupt Mochi mid-sentence anytime you start talking!
 

@@ -261,7 +261,7 @@ export async function queryLMStudioBackend(
     const { invoke } = await import('@tauri-apps/api/core');
     const sysPrompt =
       systemOverride ||
-      `Your name is ${petName}. You are a sweet, cute desktop companion for ${targetUser}. CRITICAL: Your name is ${petName}, and the human's name is ${targetUser}. When ${targetUser} says 'Hey ${petName}', greet them back as 'Hi ${targetUser}!' — NEVER call the human ${petName}! Reply in 1 short, cheerful sentence.`;
+      `Your name is ${petName}. You are a sweet, cute desktop companion for ${targetUser}. CRITICAL: Your name is ${petName}, and the human's name is ${targetUser}. When ${targetUser} says 'Hey ${petName}', greet them back as 'Hi ${targetUser}!' — NEVER call the human ${petName}! Reply in 1 short, cheerful sentence. When ${targetUser} asks to find places, restaurants, news, facts, or questions needing web knowledge, output: [ACTION: web_search {"query": "<search query>"}].`;
 
     const payload = {
       model: cfg.model,
@@ -287,7 +287,7 @@ export async function queryLMStudioBackend(
     const content = data.choices?.[0]?.message?.content?.trim() || '';
     if (content) {
       const cleaned = fixSelfAddressing(
-        content.replace(/\[ACTION:[\s\S]*?\]/gi, '').trim(),
+        content.replace(/\[(?:ACTION|[A-Z_]+):?[\s\S]*?\]/gi, '').trim(),
         petName,
         targetUser
       );

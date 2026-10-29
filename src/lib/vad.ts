@@ -2,6 +2,9 @@ export interface VADOptions {
   onSpeechStart?: () => void;
   onSpeechEnd?: (audio: Float32Array) => void;
   onVADMisfire?: () => void;
+  positiveSpeechThreshold?: number;
+  negativeSpeechThreshold?: number;
+  minSpeechFrames?: number;
 }
 
 export interface VADController {
@@ -35,7 +38,7 @@ export function createVAD(options: VADOptions): VADController {
         audio: {
           echoCancellation: true,
           noiseSuppression: true,
-          autoGainControl: true,
+          autoGainControl: false, // Turn off AGC to avoid amplifying background chatter
           channelCount: 1,
           sampleRate: 16000,
         },
@@ -43,6 +46,10 @@ export function createVAD(options: VADOptions): VADController {
 
       activeMicVad = await MicVAD.new({
         stream,
+        positiveSpeechThreshold: options.positiveSpeechThreshold ?? 0.65, // Tightened from 0.50
+        negativeSpeechThreshold: options.negativeSpeechThreshold ?? 0.40, // Tightened from 0.35
+        minSpeechFrames: options.minSpeechFrames ?? 5, // Requires sustained intentional speech
+        redemptionFrames: 8,
         onSpeechStart: () => {
           if (isRunning) {
             options.onSpeechStart?.();
@@ -69,7 +76,7 @@ export function createVAD(options: VADOptions): VADController {
   async function startFallbackRMS() {
     try {
       fallbackStream = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: true, noiseSuppression: true },
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: false },
       });
       audioContext = new AudioContext({ sampleRate: 16000 });
       const source = audioContext.createMediaStreamSource(fallbackStream);
@@ -91,7 +98,7 @@ export function createVAD(options: VADOptions): VADController {
         }
         const rms = Math.sqrt(sum / dataArray.length);
 
-        if (rms > 0.035) {
+        if (rms > 0.05) {
           silenceFrames = 0;
           if (!fallbackSpeaking) {
             fallbackSpeaking = true;

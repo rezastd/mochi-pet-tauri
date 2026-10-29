@@ -1,7 +1,7 @@
 import { writable, get } from 'svelte/store';
 
 /** Which companion character is rendered on the desktop. */
-export type AvatarType = 'mochi' | 'anime';
+export type AvatarType = 'mochi' | 'anime' | 'vrm';
 export type ModelMode = 'local' | 'api';
 export type ApiPreset = 'openai' | 'groq' | 'openrouter' | 'custom';
 
@@ -22,6 +22,13 @@ export interface UserProfile {
   apiBaseUrl: string;
   apiKey: string;
   apiModel: string;
+  // Internet Access & Web Search:
+  webSearchEnabled: boolean;
+  defaultSearchEngine: 'auto' | 'bing' | 'wikipedia';
+  tavilyApiKey: string;
+  // Voice Listening & Wake-word:
+  wakeWordEnabled: boolean;
+  wakeWordTimeoutSeconds: number;
 }
 
 const STORAGE_KEY = 'mochi_user_profile_v1';
@@ -42,6 +49,11 @@ const defaultProfile: UserProfile = {
   apiBaseUrl: 'https://api.openai.com/v1',
   apiKey: '',
   apiModel: 'gpt-4o-mini',
+  webSearchEnabled: true,
+  defaultSearchEngine: 'auto',
+  tavilyApiKey: '',
+  wakeWordEnabled: true,
+  wakeWordTimeoutSeconds: 10,
 };
 
 function loadProfile(): UserProfile {

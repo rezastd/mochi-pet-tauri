@@ -1,6 +1,7 @@
 import { writable, get } from 'svelte/store';
 import { profileStore } from './profile';
 import { mood } from './mood';
+import { feedReaction, petReaction } from './reactions';
 import { speakText } from './audio';
 import { moodTrackerStore, MOOD_CONFIG, type UserMoodRating } from './moodTracker';
 
@@ -392,6 +393,67 @@ export function executeAssistantAction(action: string, data?: any): AssistantAct
       };
     }
 
+    case 'start_dance': {
+      mood.setExcited();
+      mood.addAffection(15);
+      return {
+        action,
+        success: true,
+        message: `Yay! Let's dance together, ${profile.userName}! 🎶💃`,
+      };
+    }
+
+    case 'stop_dance': {
+      mood.setHappy();
+      return {
+        action,
+        success: true,
+        message: `Phew, stopping dance! ✨`,
+      };
+    }
+
+    case 'head_on_palm': {
+      mood.setHappy();
+      mood.addAffection(10);
+      return {
+        action,
+        success: true,
+        message: `Hehe, I love resting my chin and watching you work, ${profile.userName}! 💕`,
+      };
+    }
+
+    case 'vrm_gesture': {
+      const gesture = typeof data === 'string' ? data : data?.gesture || 'twirl';
+      mood.setHappy();
+      mood.addAffection(8);
+      return {
+        action,
+        success: true,
+        message: `✨`,
+        data: { gesture },
+      };
+    }
+
+    case 'web_search': {
+      const q = typeof data === 'string' ? data : data?.query || '';
+      return {
+        action,
+        success: true,
+        message: `Searching the web for: "${q}" 🌐`,
+        data: { query: q },
+      };
+    }
+
+    case 'web_fetch': {
+      const u = typeof data === 'string' ? data : data?.url || '';
+      return {
+        action,
+        success: true,
+        message: `Fetching webpage: "${u}" 🌐`,
+        data: { url: u },
+      };
+    }
+
     default:
       return {
         action,
@@ -572,12 +634,248 @@ export function processAssistantIntent(
 
   // 6. Feeding or petting by voice:
   if (lower.includes('feed') || lower.includes('snack') || lower.includes('eat')) {
+    const reaction = feedReaction(get(mood.stats), profile.petName, profile.userName);
     const res = executeAssistantAction('feed_pet');
     return {
       handled: true,
-      replyText: `*nom nom nom* Thank you for the snack, ${profile.userName}! 🍙❤️`,
+      replyText: reaction.speech,
       moodState: 'excited',
       actionResult: res,
+    };
+  }
+
+  if (
+    lower.includes('headpat') ||
+    lower.includes('head pat') ||
+    lower.includes('pet you') ||
+    lower.includes('pat your head') ||
+    lower.includes('good girl')
+  ) {
+    const reaction = petReaction(get(mood.stats), profile.petName, profile.userName, 'head');
+    const res = executeAssistantAction('pet_companion');
+    return {
+      handled: true,
+      replyText: reaction.speech,
+      moodState: 'happy',
+      actionResult: res,
+    };
+  }
+
+  // 6b. Dancing gesture: "dance", "let's dance", "dance for me", "can you dance", "show me a dance", "menari", "music"
+  if (
+    lower.includes('stop dancing') ||
+    lower.includes('stop dance') ||
+    lower.includes('done dancing') ||
+    lower.includes('berhenti menari')
+  ) {
+    const res = executeAssistantAction('stop_dance');
+    return {
+      handled: true,
+      replyText: `Phew! Catching my breath, ${profile.userName}! That was fun! ✨`,
+      moodState: 'happy',
+      actionResult: res,
+    };
+  }
+
+  if (
+    lower === 'dance' ||
+    lower.includes("let's dance") ||
+    lower.includes('dance for me') ||
+    lower.includes('can you dance') ||
+    lower.includes('show me a dance') ||
+    lower.includes('time to dance') ||
+    lower.includes('start dancing') ||
+    lower.includes('menari') ||
+    lower.includes('joget') ||
+    lower.includes('listen to this music') ||
+    lower.includes('play music') ||
+    lower.includes('music time') ||
+    lower.includes('hear the music')
+  ) {
+    const res = executeAssistantAction('start_dance');
+    return {
+      handled: true,
+      replyText: `Yay! Let's dance together, ${profile.userName}! 🎶💃`,
+      moodState: 'excited',
+      actionResult: res,
+    };
+  }
+
+  // 6c. Head on palm / Daydream pose: "head on palm", "lean on hand", "rest your head", "daydream", "look at me", "lean on palm"
+  if (
+    lower.includes('head on palm') ||
+    lower.includes('head on your palm') ||
+    lower.includes('lean on your hand') ||
+    lower.includes('lean on hand') ||
+    lower.includes('lean on palm') ||
+    lower.includes('rest your head') ||
+    lower.includes('rest your chin') ||
+    lower.includes('daydream') ||
+    lower.includes('look at me') ||
+    lower.includes('watch me work') ||
+    lower.includes('keep me company') ||
+    lower.includes('bengong') ||
+    lower.includes('melamun') ||
+    lower === 'lean'
+  ) {
+    const res = executeAssistantAction('head_on_palm');
+    return {
+      handled: true,
+      replyText: `Hehe, I love resting my chin and watching you work, ${profile.userName}! 💕`,
+      moodState: 'happy',
+      actionResult: res,
+    };
+  }
+
+  // 6d. 3D body turning / spinning / waving gestures:
+  if (
+    lower.includes('turn around') ||
+    lower.includes('spin around') ||
+    lower.includes('do a spin') ||
+    lower.includes('do a twirl') ||
+    lower.includes('twirl') ||
+    lower.includes('show me your outfit') ||
+    lower.includes('berputar') ||
+    lower === 'spin'
+  ) {
+    const res = executeAssistantAction('vrm_gesture', { gesture: 'twirl' });
+    return {
+      handled: true,
+      replyText: `Tadaa! How does my outfit look from every angle, ${profile.userName}?`,
+      moodState: 'excited',
+      actionResult: res,
+    };
+  }
+
+  if (
+    lower === 'wave' ||
+    lower.includes('wave at me') ||
+    lower.includes('give me a wave') ||
+    lower.includes('lambai')
+  ) {
+    const res = executeAssistantAction('vrm_gesture', { gesture: 'wave' });
+    return {
+      handled: true,
+      replyText: `Hiii over there, ${profile.userName}!`,
+      moodState: 'happy',
+      actionResult: res,
+    };
+  }
+
+  // 7. Web search & Internet access:
+  // Direct search phrases: "search...", "find me...", "find...", "can you find...", "help me find...",
+  // "look up...", "google...", "cari...", "carikan...", "tolong cari..."
+  const directSearchMatch = text.match(
+    /^(?:search(?:\s+the\s+web|\s+the\s+internet|\s+online)?\s+for|search|find\s+me|find\s+some|find\s+a|find|can\s+you\s+find|please\s+find|help\s+me\s+find|look\s+up|lookup|google|browse\s+for|check\s+online\s+for|cari\s+kan|carikan|cari|tolong\s+cari(?:kan)?)\s+(.*)/i
+  );
+  if (directSearchMatch && directSearchMatch[1]) {
+    let q = directSearchMatch[1].trim().replace(/^["']|["']$/g, '');
+    // Clean leading prepositions/articles like "information about", "info on", "places for", etc.
+    q = q.replace(/^(?:information\s+about|information\s+on|info\s+about|info\s+on|details\s+on|details\s+about|some|a|an)\s+/i, '');
+    if (q) {
+      return {
+        handled: true,
+        actionResult: {
+          action: 'web_search',
+          success: true,
+          message: `Searching the web for "${q}"... 🌐`,
+          data: { query: q },
+        },
+      };
+    }
+  }
+
+  // Recommendation & Location queries:
+  // "recommend restaurants in bogor", "best cafes in bandung", "where can I find fancy restaurants in bogor"
+  const recommendMatch = text.match(
+    /^(?:recommend(?:\s+me)?|suggest(?:\s+me)?|give\s+me\s+recommendations?\s+for|what\s+are\s+the\s+best|where\s+can\s+i\s+find|where\s+are\s+the\s+best|where\s+is\s+the\s+best|best|rekomendasi)\s+(.*)/i
+  );
+  if (recommendMatch && recommendMatch[1]) {
+    const q = recommendMatch[1].trim().replace(/^["']|["']$/g, '').replace(/\?+$/, '');
+    if (q) {
+      return {
+        handled: true,
+        actionResult: {
+          action: 'web_search',
+          success: true,
+          message: `Looking up recommendations for "${q}"... 🌐`,
+          data: { query: q },
+        },
+      };
+    }
+  }
+
+  // Indonesian location search: "restoran di bogor", "tempat makan di bogor", "kafe di bogor", "hotel di bandung"
+  const indoLocMatch = text.match(
+    /^(?:restoran|tempat\s+makan|kuliner|kafe|cafe|hotel|wisata)\s+(?:di|near|sekitar)\s+(.*)/i
+  );
+  if (indoLocMatch) {
+    return {
+      handled: true,
+      actionResult: {
+        action: 'web_search',
+        success: true,
+        message: `Mencari informasi tentang "${text}"... 🌐`,
+        data: { query: text },
+      },
+    };
+  }
+
+  // Weather query: "weather in ...", "what's the weather in ..."
+  const weatherMatch = text.match(
+    /^(?:what(?:'s| is) the weather in|weather in|how is the weather in|weather for|cuaca\s+di)\s+(.*)/i
+  );
+  if (weatherMatch && weatherMatch[1]) {
+    const city = weatherMatch[1].trim().replace(/\?+$/, '');
+    if (city) {
+      return {
+        handled: true,
+        actionResult: {
+          action: 'web_search',
+          success: true,
+          message: `Checking the weather for ${city}... ⛅`,
+          data: { query: `weather in ${city}` },
+        },
+      };
+    }
+  }
+
+  // General questions (e.g. "who is ...", "what is ... in ...", "what are fancy restaurants in ...")
+  // Exclude personal companion questions ("how are you", "who are you", "what is your name", "what are you doing")
+  const isCompanionQuestion = /^(?:who\s+are\s+you|what\s+is\s+your\s+name|how\s+are\s+you|how\s+do\s+you\s+feel|what\s+are\s+you\s+doing|what\s+can\s+you\s+do)\b/i.test(text);
+  if (!isCompanionQuestion) {
+    const questionMatch = text.match(
+      /^(?:what(?:'s| is| are)|who(?:'s| is| are)|where(?:'s| is| are)|when(?:'s| is| are)|how\s+(?:to|does|do))\s+(.*)/i
+    );
+    if (questionMatch && questionMatch[1]) {
+      const q = text.replace(/\?+$/, '').trim();
+      // If it mentions a place or entity or action (e.g. "what are fancy restaurants in bogor", "where is bogor botanical garden")
+      if (q.length > 8) {
+        return {
+          handled: true,
+          actionResult: {
+            action: 'web_search',
+            success: true,
+            message: `Searching for "${q}"... 🌐`,
+            data: { query: q },
+          },
+        };
+      }
+    }
+  }
+
+  // Web fetch: URL detection or "fetch / read page https://..."
+  const urlMatch = text.match(/(https?:\/\/[^\s]+)/i);
+  if (urlMatch && urlMatch[1]) {
+    const url = urlMatch[1].trim();
+    return {
+      handled: true,
+      actionResult: {
+        action: 'web_fetch',
+        success: true,
+        message: `Reading webpage at ${url}... 🌐`,
+        data: { url },
+      },
     };
   }
 

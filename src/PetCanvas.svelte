@@ -1,31 +1,103 @@
 <script lang="ts">
-  import { createEventDispatcher } from 'svelte';
+  import { createEventDispatcher, onDestroy } from 'svelte';
   import type { MoodType } from './lib/mood';
 
   export let mood: MoodType = 'happy';
   export let isListening = false;
   export let isSpeaking = false;
+  export let isDancing = false;
+  export let isHeadOnPalm = false;
   export let affection = 70;
   export let hunger = 80;
   export let energy = 90;
+  export let name = 'Mochi';
+  export let compact = false;
+  export let petSignal = 0;
+  export let feedSignal = 0;
 
   const dispatch = createEventDispatcher();
 
   let hearts: Array<{ id: number; x: number; y: number }> = [];
-  let nextHeartId = 0;
+  let snacks: Array<{ id: number; x: number; y: number; symbol: string }> = [];
+  let danceNotes: Array<{ id: number; symbol: string; x: number; y: number }> = [];
+  let dreamBubbles: Array<{ id: number; symbol: string; x: number; y: number }> = [];
+  let fxId = 0;
+  let danceInterval: number | undefined;
+  let dreamInterval: number | undefined;
+
+  function spawnHeart(x = 70, y = 55) {
+    const id = fxId++;
+    hearts = [...hearts, { id, x, y }];
+    setTimeout(() => (hearts = hearts.filter((h) => h.id !== id)), 1200);
+  }
+
+  function spawnSnack() {
+    const symbols = ['🍙', '🍡', '🍓', '🍪', '🍰'];
+    const id = fxId++;
+    const symbol = symbols[Math.floor(Math.random() * symbols.length)];
+    snacks = [...snacks, { id, x: 52 + Math.random() * 36, y: 65, symbol }];
+    setTimeout(() => (snacks = snacks.filter((s) => s.id !== id)), 1800);
+  }
+
+  let lastPetSignal = petSignal;
+  let lastFeedSignal = feedSignal;
+  $: if (petSignal !== lastPetSignal) {
+    lastPetSignal = petSignal;
+    spawnHeart();
+  }
+  $: if (feedSignal !== lastFeedSignal) {
+    lastFeedSignal = feedSignal;
+    spawnSnack();
+  }
+
+  $: if (isDancing) {
+    if (!danceInterval) {
+      spawnDanceNote();
+      danceInterval = window.setInterval(spawnDanceNote, 550);
+    }
+  } else {
+    if (danceInterval) {
+      clearInterval(danceInterval);
+      danceInterval = undefined;
+    }
+    danceNotes = [];
+  }
+
+  function spawnDanceNote() {
+    const symbols = ['🎶', '🎵', '✨', '💖', '⭐'];
+    const id = fxId++;
+    const symbol = symbols[Math.floor(Math.random() * symbols.length)];
+    danceNotes = [...danceNotes.slice(-6), { id, symbol, x: 18 + Math.random() * 100, y: 45 + Math.random() * 55 }];
+    setTimeout(() => (danceNotes = danceNotes.filter((n) => n.id !== id)), 1500);
+  }
+
+  $: if (isHeadOnPalm) {
+    if (!dreamInterval) {
+      spawnDreamBubble();
+      dreamInterval = window.setInterval(spawnDreamBubble, 1300);
+    }
+  } else {
+    if (dreamInterval) {
+      clearInterval(dreamInterval);
+      dreamInterval = undefined;
+    }
+    dreamBubbles = [];
+  }
+
+  function spawnDreamBubble() {
+    const symbols = ['💭', '✨', '🌸', '🍵', '💕'];
+    const id = fxId++;
+    const symbol = symbols[Math.floor(Math.random() * symbols.length)];
+    dreamBubbles = [...dreamBubbles.slice(-4), { id, symbol, x: 85 + Math.random() * 30, y: 20 + Math.random() * 25 }];
+    setTimeout(() => (dreamBubbles = dreamBubbles.filter((b) => b.id !== id)), 2200);
+  }
 
   function handlePetClick(e?: MouseEvent) {
     const target = e?.currentTarget as HTMLElement | undefined;
     const rect = target?.getBoundingClientRect();
     const x = e && rect ? e.clientX - rect.left : 70;
     const y = e && rect ? e.clientY - rect.top : 60;
-
-    const id = nextHeartId++;
-    hearts = [...hearts, { id, x, y }];
-    setTimeout(() => {
-      hearts = hearts.filter((h) => h.id !== id);
-    }, 1200);
-
+    spawnHeart(x, y);
     dispatch('pet');
   }
 
@@ -35,33 +107,28 @@
     }
   }
 
-  $: emoji = (() => {
-    if (isListening) return '👂';
-    if (isSpeaking) return '🗣️';
-    switch (mood) {
-      case 'excited': return '✨🍡';
-      case 'bored': return '🥺';
-      case 'sleepy': return '😴';
-      case 'hungry': return '🍙';
-      case 'chilling': return '🍵';
-      case 'happy':
-      default: return '🍡';
-    }
-  })();
-
   $: moodLabel = (() => {
+    if (isDancing) return 'dancing 🎶';
+    if (isHeadOnPalm) return 'daydreaming 💭';
     if (isListening) return 'listening...';
     if (isSpeaking) return 'talking...';
     return mood;
   })();
+
+  onDestroy(() => {
+    if (danceInterval) clearInterval(danceInterval);
+    if (dreamInterval) clearInterval(dreamInterval);
+  });
 </script>
 
-<div class="pet-container">
+<div class="pet-container" class:compact>
   <!-- Interactive Floating Pet Character -->
   <div
     class="pet-avatar"
     class:listening={isListening}
     class:speaking={isSpeaking}
+    class:dancing={isDancing}
+    class:daydreaming={isHeadOnPalm}
     class:excited={mood === 'excited'}
     class:sleepy={mood === 'sleepy'}
     class:bored={mood === 'bored'}
@@ -70,7 +137,7 @@
     on:keydown={handleKey}
     role="button"
     tabindex="0"
-    title="Click to pet Mochi! Drag to move. Hunger: {Math.round(hunger)}%, Energy: {Math.round(energy)}%"
+    title="Click to pet {name}! Drag to move. Hunger: {Math.round(hunger)}%, Energy: {Math.round(energy)}%"
   >
     <!-- Outer Glow Wave Ring when listening -->
     {#if isListening}
@@ -155,18 +222,33 @@
       {/if}
     </div>
 
-    <!-- Heart particles on pet -->
+    <!-- Heart & Snack & Music/Dream particles -->
+    {#each danceNotes as note (note.id)}
+      <span class="floating-note" style="left: {note.x}px; top: {note.y}px;">{note.symbol}</span>
+    {/each}
+    {#each dreamBubbles as bubble (bubble.id)}
+      <span class="floating-dream" style="left: {bubble.x}px; top: {bubble.y}px;">{bubble.symbol}</span>
+    {/each}
+    {#each snacks as snack (snack.id)}
+      <span class="floating-snack" style="left: {snack.x}px; top: {snack.y}px;">{snack.symbol}</span>
+    {/each}
     {#each hearts as heart (heart.id)}
       <span class="floating-heart" style="left: {heart.x}px; top: {heart.y}px;">❤️</span>
     {/each}
   </div>
 
   <!-- Soft Floor Shadow -->
-  <div class="ground-shadow" class:pulse-shadow={isSpeaking || isListening}></div>
+  <div class="ground-shadow" class:pulse-shadow={isSpeaking || isListening || isDancing}></div>
 
   <!-- Mini Pet Status Badge -->
   <div class="mini-badge">
-    <span class="badge-dot" class:dot-active={isListening} class:dot-speaking={isSpeaking}></span>
+    <span
+      class="badge-dot"
+      class:dot-active={isListening}
+      class:dot-speaking={isSpeaking}
+      class:dot-dancing={isDancing}
+      class:dot-palm={isHeadOnPalm}
+    ></span>
     <span class="badge-text">{moodLabel}</span>
     <span class="badge-stat" title="Affection">❤️ {Math.round(affection)}%</span>
   </div>
@@ -191,9 +273,14 @@
     align-items: center;
     justify-content: center;
     cursor: grab;
-    transition: transform 0.2s cubic-bezier(0.34, 1.56, 0.64, 1);
+    transition: transform 0.2s cubic-bezier(0.34, 1.56, 0.64, 1), width 0.25s ease, height 0.25s ease;
     animation: floaty 3.2s ease-in-out infinite;
     -webkit-app-region: drag;
+  }
+
+  .pet-container.compact .pet-avatar {
+    width: 185px;
+    height: 168px;
   }
 
   .pet-avatar:active {
@@ -322,6 +409,15 @@
     animation: blink 0.4s ease-in-out infinite;
   }
 
+  .dot-dancing {
+    background-color: #f59e0b;
+    animation: blink 0.5s ease-in-out infinite;
+  }
+
+  .dot-palm {
+    background-color: #ec4899;
+  }
+
   .badge-stat {
     color: #ff5a79;
     font-weight: 600;
@@ -351,6 +447,54 @@
 
   .excited {
     animation: excitedBounce 0.5s ease-in-out infinite alternate !important;
+  }
+
+  .dancing {
+    animation: mochiDance 0.9s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite !important;
+  }
+
+  .daydreaming {
+    animation: mochiDream 3.4s ease-in-out infinite !important;
+  }
+
+  .floating-note {
+    position: absolute;
+    font-size: 19px;
+    pointer-events: none;
+    animation: heartFly 1.5s forwards cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+
+  .floating-dream {
+    position: absolute;
+    font-size: 18px;
+    pointer-events: none;
+    animation: heartFly 2.2s forwards cubic-bezier(0.2, 0.7, 0.3, 1);
+  }
+
+  .floating-snack {
+    position: absolute;
+    font-size: 22px;
+    pointer-events: none;
+    animation: snackPop 1.8s forwards ease-in-out;
+  }
+
+  @keyframes mochiDance {
+    0%, 100% { transform: translateY(0) rotate(-7deg) scale(1.04, 0.96); }
+    25% { transform: translateY(-10px) rotate(0deg) scale(0.97, 1.05); }
+    50% { transform: translateY(0) rotate(7deg) scale(1.04, 0.96); }
+    75% { transform: translateY(-10px) rotate(0deg) scale(0.97, 1.05); }
+  }
+
+  @keyframes mochiDream {
+    0%, 100% { transform: translateY(0) rotate(-2.5deg); }
+    50% { transform: translateY(-4px) rotate(2deg); }
+  }
+
+  @keyframes snackPop {
+    0% { transform: translate(-50%, 18px) scale(0.4); opacity: 0; }
+    30% { transform: translate(-50%, -6px) scale(1.15); opacity: 1; }
+    70% { transform: translate(-50%, -10px) scale(0.9); opacity: 1; }
+    100% { transform: translate(-50%, -14px) scale(0.1); opacity: 0; }
   }
 
   @keyframes speakingBounce {

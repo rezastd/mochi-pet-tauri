@@ -23,10 +23,18 @@
     queryLMStudioBackend,
     safeUserName,
   } from '../lib/lmStudio';
+  import {
+    performWebSearch,
+    performWebFetch,
+    searchAndSynthesizeAnswer,
+    fetchAndSummarizePage,
+    type WebSearchResponse,
+    type WebFetchResult,
+  } from '../lib/webSearch';
   import { onMount } from 'svelte';
   import AvatarPicker from './AvatarPicker.svelte';
 
-  export let activeTab: 'notes' | 'tasks' | 'wellness' | 'ideate' | 'mood' | 'settings' = 'notes';
+  export let activeTab: 'notes' | 'tasks' | 'wellness' | 'ideate' | 'web' | 'mood' | 'settings' = 'notes';
 
   const dispatch = createEventDispatcher();
 
@@ -43,6 +51,21 @@
   let editApiKey = $profileStore.apiKey || '';
   let editApiModel = $profileStore.apiModel || 'gpt-4o-mini';
   let showApiKey = false;
+
+  // Web & Internet Access state
+  let webInput = '';
+  let isWebSearching = false;
+  let isWebFetching = false;
+  let webSearchResponse: WebSearchResponse | null = null;
+  let webFetchResult: WebFetchResult | null = null;
+  let webSynthesizedReply = '';
+  let webSummaryResult = '';
+
+  // Web Settings state
+  let editWebSearchEnabled = $profileStore.webSearchEnabled !== false;
+  let editDefaultSearchEngine: 'auto' | 'bing' | 'wikipedia' = $profileStore.defaultSearchEngine || 'auto';
+  let editTavilyApiKey = $profileStore.tavilyApiKey || '';
+  let showTavilyKey = false;
 
   // Diagnostic & Test state
   let lmStudioStatus: 'checking' | 'connected' | 'disconnected' = 'checking';
@@ -156,6 +179,8 @@
   let waterInterval = $profileStore.waterReminderMinutes;
   let stretchInterval = $profileStore.stretchReminderMinutes;
   let remindersToggle = $profileStore.remindersEnabled;
+  let editWakeWordEnabled = $profileStore.wakeWordEnabled ?? true;
+  let editWakeWordTimeout = $profileStore.wakeWordTimeoutSeconds ?? 10;
 
   function handleAddNote() {
     if (!noteInput.trim()) return;
@@ -223,6 +248,87 @@
     moodReflectionInput = '';
   }
 
+  async function handleWebSearchAction(customQuery?: string) {
+    const q = (customQuery || webInput).trim();
+    if (!q) return;
+    if (q.startsWith('http://') || q.startsWith('https://')) {
+      handleWebFetchAction(q);
+      return;
+    }
+    webInput = q;
+    isWebSearching = true;
+    webFetchResult = null;
+    webSummaryResult = '';
+    webSynthesizedReply = `Searching the live web for "${q}"... 🌐`;
+    mood.setExcited();
+
+    try {
+      const res = await searchAndSynthesizeAnswer(
+        q,
+        $profileStore.petName,
+        $profileStore.userName
+      );
+      webSearchResponse = res.searchResponse;
+      webSynthesizedReply = res.replyText;
+      speakText(res.replyText);
+      mood.setHappy();
+    } catch (err) {
+      console.warn('Web search error:', err);
+      webSynthesizedReply = 'Could not reach search engine right now.';
+    } finally {
+      isWebSearching = false;
+    }
+  }
+
+  async function handleWebFetchAction(customUrl?: string) {
+    const u = (customUrl || webInput).trim();
+    if (!u) return;
+    webInput = u;
+    isWebFetching = true;
+    webSearchResponse = null;
+    webSynthesizedReply = '';
+    webSummaryResult = `Fetching and reading webpage at ${u}... 🌐`;
+    mood.setExcited();
+
+    try {
+      const res = await fetchAndSummarizePage(
+        u,
+        $profileStore.petName,
+        $profileStore.userName
+      );
+      webFetchResult = res.fetchResult;
+      webSummaryResult = res.summary;
+      speakText(res.summary);
+      mood.setHappy();
+    } catch (err) {
+      console.warn('Web fetch error:', err);
+      webSummaryResult = 'Could not fetch webpage.';
+    } finally {
+      isWebFetching = false;
+    }
+  }
+
+  async function handleSummarizeResult(url: string) {
+    isWebFetching = true;
+    webSummaryResult = `Reading ${url}... 🌐`;
+    mood.setExcited();
+    try {
+      const res = await fetchAndSummarizePage(
+        url,
+        $profileStore.petName,
+        $profileStore.userName
+      );
+      webFetchResult = res.fetchResult;
+      webSummaryResult = res.summary;
+      speakText(res.summary);
+      mood.setHappy();
+    } catch (err) {
+      webSummaryResult = 'Could not summarize page.';
+    } finally {
+      isWebFetching = false;
+    }
+  }
+
   function handleSaveSettings() {
     companionVoiceName.set(selectedVoice);
     profileStore.updateProfile({
@@ -238,6 +344,11 @@
       apiBaseUrl: editApiBaseUrl.trim() || 'https://api.openai.com/v1',
       apiKey: editApiKey.trim(),
       apiModel: editApiModel.trim() || 'gpt-4o-mini',
+      webSearchEnabled: editWebSearchEnabled,
+      defaultSearchEngine: editDefaultSearchEngine,
+      tavilyApiKey: editTavilyApiKey.trim(),
+      wakeWordEnabled: editWakeWordEnabled,
+      wakeWordTimeoutSeconds: Number(editWakeWordTimeout) || 10,
     });
     dispatch('close');
   }
@@ -286,6 +397,14 @@
         title="Ideation"
       >
         💡 Ideas
+      </button>
+      <button
+        class="tab-btn"
+        class:active={activeTab === 'web'}
+        on:click={() => (activeTab = 'web')}
+        title="Search Web & Fetch URLs"
+      >
+        🌐 Web
       </button>
       <button
         class="tab-btn"
@@ -479,6 +598,139 @@
         {/if}
       </div>
 
+    <!-- TAB: WEB SEARCH & INTERNET ACCESS -->
+    {:else if activeTab === 'web'}
+      <div class="tab-pane">
+        <div class="web-hero">
+          <div class="web-icon">🌐</div>
+          <div class="web-hero-text">
+            <span class="web-hero-title">Live Internet & Web Access</span>
+            <span class="web-hero-desc">Search the live web or fetch and read any URL with {$profileStore.petName}!</span>
+          </div>
+        </div>
+
+        <div class="input-card">
+          <input
+            type="text"
+            bind:value={webInput}
+            placeholder="Search query (e.g. latest tech news) or URL..."
+            class="clean-input"
+            on:keydown={(e) => e.key === 'Enter' && handleWebSearchAction()}
+          />
+          <div class="input-actions">
+            <button
+              class="btn-sm primary"
+              on:click={() => handleWebSearchAction()}
+              disabled={isWebSearching || isWebFetching}
+            >
+              {isWebSearching ? 'Searching...' : '🔍 Search'}
+            </button>
+            <button
+              class="btn-sm"
+              on:click={() => handleWebFetchAction()}
+              disabled={isWebSearching || isWebFetching}
+              title="Fetch and extract readable text from URL"
+            >
+              {isWebFetching ? 'Reading...' : '📄 Fetch URL'}
+            </button>
+          </div>
+        </div>
+
+        <!-- Suggestion Chips -->
+        <div class="prompt-chips" style="margin-bottom: 4px;">
+          <span class="chip-label">Quick:</span>
+          <button class="prompt-chip" on:click={() => handleWebSearchAction('latest AI tech news')}>
+            🤖 AI News
+          </button>
+          <button class="prompt-chip" on:click={() => handleWebSearchAction('weather today')}>
+            ⛅ Weather
+          </button>
+          <button class="prompt-chip" on:click={() => handleWebSearchAction('what is Svelte 5 runes')}>
+            ⚡ Svelte 5
+          </button>
+          <button class="prompt-chip" on:click={() => handleWebFetchAction('https://news.ycombinator.com')}>
+            📰 HackerNews
+          </button>
+        </div>
+
+        <!-- Synthesized Companion Answer -->
+        {#if webSynthesizedReply}
+          <div class="spark-result-card" style="margin-bottom: 8px;">
+            <div class="spark-label">✨ {$profileStore.petName}'s Web Insight:</div>
+            <p class="spark-text">{webSynthesizedReply}</p>
+            <div class="spark-actions">
+              <button class="btn-sm" on:click={() => speakText(webSynthesizedReply)}>🔊 Speak Again</button>
+            </div>
+          </div>
+        {/if}
+
+        <!-- Web Fetch Summary / Content Result -->
+        {#if webFetchResult}
+          <div class="fetch-result-card">
+            <div class="fetch-header">
+              <span class="fetch-title">{webFetchResult.title}</span>
+              <span class="badge-pill">{webFetchResult.length} chars</span>
+            </div>
+            {#if webSummaryResult}
+              <div class="fetch-summary-box">
+                <strong>📝 Summary:</strong>
+                <p>{webSummaryResult}</p>
+              </div>
+            {/if}
+            <div class="fetch-preview-box">
+              <pre>{webFetchResult.content.slice(0, 800)}{webFetchResult.content.length > 800 ? '...' : ''}</pre>
+            </div>
+            <div class="card-actions" style="margin-top: 6px;">
+              <button class="btn-sm primary" on:click={() => handleSummarizeResult(webFetchResult.url)}>
+                💬 Re-summarize with {$profileStore.petName}
+              </button>
+              <a href={webFetchResult.url} target="_blank" rel="noreferrer" class="link-btn" style="font-size: 11px;">
+                Open in Browser ↗
+              </a>
+            </div>
+          </div>
+        {/if}
+
+        <!-- Search Results List -->
+        {#if webSearchResponse}
+          <div class="search-results-container">
+            <div class="search-meta-bar">
+              <span>Results for "<strong>{webSearchResponse.query}</strong>"</span>
+              <span class="badge-pill source-pill">Engine: {webSearchResponse.source}</span>
+            </div>
+
+            {#if webSearchResponse.results.length === 0}
+              <div class="empty-state">No web results found for this search.</div>
+            {:else}
+              <div class="items-list">
+                {#each webSearchResponse.results as item}
+                  <div class="search-item-card">
+                    <div class="item-header">
+                      <a href={item.url} target="_blank" rel="noreferrer" class="search-item-title">
+                        {item.title} ↗
+                      </a>
+                    </div>
+                    <p class="search-item-snippet">{item.snippet}</p>
+                    <div class="search-item-actions">
+                      <button
+                        class="btn-xs"
+                        on:click={() => handleSummarizeResult(item.url)}
+                        title="Fetch and summarize this page with Mochi"
+                      >
+                        📄 Read & Summarize
+                      </button>
+                      <span class="search-item-domain">
+                        {item.url.replace(/^https?:\/\//, '').split('/')[0]}
+                      </span>
+                    </div>
+                  </div>
+                {/each}
+              </div>
+            {/if}
+          </div>
+        {/if}
+      </div>
+
     <!-- TAB: MOOD & END-OF-WORK CHECK-IN -->
     {:else if activeTab === 'mood'}
       <div class="tab-pane">
@@ -581,6 +833,45 @@
           <span style="font-size: 11px; color: #777; margin-top: 3px;">
             Neural TTS engine • Distinct cute companion voices with pitch & prosody tuning.
           </span>
+        </div>
+
+        <!-- Voice Listening & Wake-Word Settings -->
+        <div class="setting-group lm-status-card">
+          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
+            <span class="setting-label" style="margin: 0; font-weight: 700;">🎙️ Voice & Wake-Word Gate</span>
+            <span class="status-badge" class:online={editWakeWordEnabled} class:offline={!editWakeWordEnabled}>
+              {editWakeWordEnabled ? '🟢 Wake-Word Active' : '⚪ Open Mic (Always Listening)'}
+            </span>
+          </div>
+
+          <div class="setting-toggle-row" style="margin-bottom: 8px;">
+            <label for="wakeWordToggle" class="sub-label" style="margin: 0;">Require Wake Word ("Hey {editPetName || $profileStore.petName}")</label>
+            <input id="wakeWordToggle" type="checkbox" bind:checked={editWakeWordEnabled} />
+          </div>
+          <span class="field-hint" style="margin-bottom: 10px; display: block;">
+            When enabled, ignores background conversations, TV, and other voices until you address your companion by name.
+          </span>
+
+          {#if editWakeWordEnabled}
+            <div class="sub-field" style="margin-bottom: 6px;">
+              <label for="wakeWordTimeoutInput" class="sub-label">Active Conversation Window (Seconds)</label>
+              <input
+                id="wakeWordTimeoutInput"
+                type="number"
+                min="4"
+                max="30"
+                bind:value={editWakeWordTimeout}
+                class="setting-input compact-input"
+              />
+              <span class="field-hint">
+                After waking up or when your companion finishes speaking, stays awake for this long for natural follow-ups without repeating the wake word.
+              </span>
+            </div>
+          {/if}
+
+          <div style="margin-top: 8px; padding: 6px 8px; background: rgba(0,0,0,0.03); border-radius: 8px; font-size: 11px; color: #555;">
+            🛡️ <strong>Noise Protection Active:</strong> Microphone Auto Gain Control (AGC) is disabled & Silero VAD sensitivity is tightened (0.65) to block distant background voices.
+          </div>
         </div>
 
         <!-- Speech & LLM Brain Model Configuration -->
@@ -749,6 +1040,62 @@
               <pre>{lmStudioPingResult}</pre>
             </div>
           {/if}
+        </div>
+
+        <!-- Internet Access & Web Search Settings -->
+        <div class="setting-group lm-status-card">
+          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
+            <span class="setting-label" style="margin: 0; font-weight: 700;">🌐 Internet Access & Web Search</span>
+            <span class="status-badge online">Active</span>
+          </div>
+
+          <div class="setting-toggle-row" style="margin-bottom: 8px;">
+            <label for="webSearchToggle" class="sub-label" style="margin: 0;">Autonomous Web Search & Fetch</label>
+            <input id="webSearchToggle" type="checkbox" bind:checked={editWebSearchEnabled} />
+          </div>
+
+          <div class="sub-field" style="margin-bottom: 6px;">
+            <label for="searchEngineSelect" class="sub-label">Default Search Engine</label>
+            <select id="searchEngineSelect" bind:value={editDefaultSearchEngine} class="setting-input compact-input">
+              <option value="auto">Auto (Bing Web Scraper + Live Weather + Wikipedia)</option>
+              <option value="bing">Bing (Global Web Search, Zero API Key Needed)</option>
+              <option value="wikipedia">Wikipedia (Encyclopedia & Fast Summaries)</option>
+            </select>
+          </div>
+
+          <div class="sub-field">
+            <label for="tavilyKeyInput" class="sub-label">Optional Tavily API Key (For AI Agent Search)</label>
+            <div style="display: flex; gap: 6px; align-items: center;">
+              {#if showTavilyKey}
+                <input
+                  id="tavilyKeyInput"
+                  type="text"
+                  bind:value={editTavilyApiKey}
+                  placeholder="tvly-... (optional)"
+                  class="setting-input compact-input"
+                  style="flex: 1;"
+                />
+              {:else}
+                <input
+                  id="tavilyKeyInput"
+                  type="password"
+                  bind:value={editTavilyApiKey}
+                  placeholder="tvly-... (optional)"
+                  class="setting-input compact-input"
+                  style="flex: 1;"
+                />
+              {/if}
+              <button
+                type="button"
+                class="btn-sm"
+                on:click={() => (showTavilyKey = !showTavilyKey)}
+                title={showTavilyKey ? 'Hide key' : 'Show key'}
+              >
+                {showTavilyKey ? '🙈' : '👁️'}
+              </button>
+            </div>
+            <span class="field-hint">Leave blank to use built-in search engine without any API key.</span>
+          </div>
         </div>
 
         <div class="setting-group">
@@ -1552,5 +1899,172 @@
     color: #374151;
     white-space: pre-wrap;
     word-break: break-word;
+  }
+
+  .web-hero {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 10px;
+    background: #eff6ff;
+    border: 1px solid #dbeafe;
+    border-radius: 12px;
+  }
+
+  .web-icon {
+    font-size: 20px;
+  }
+
+  .web-hero-text {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .web-hero-title {
+    font-size: 11.5px;
+    font-weight: 700;
+    color: #1e40af;
+  }
+
+  .web-hero-desc {
+    font-size: 10px;
+    color: #3b82f6;
+  }
+
+  .search-results-container {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-top: 4px;
+  }
+
+  .search-meta-bar {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-size: 10.5px;
+    color: #57534e;
+    padding: 0 2px;
+  }
+
+  .source-pill {
+    background: #ecfdf5;
+    color: #059669;
+    font-weight: 600;
+  }
+
+  .search-item-card {
+    background: #ffffff;
+    border: 1px solid #e7e5e4;
+    border-radius: 10px;
+    padding: 8px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.03);
+  }
+
+  .search-item-title {
+    font-size: 11.5px;
+    font-weight: 700;
+    color: #1d4ed8;
+    text-decoration: none;
+    line-height: 1.3;
+  }
+
+  .search-item-title:hover {
+    text-decoration: underline;
+  }
+
+  .search-item-snippet {
+    margin: 0;
+    font-size: 10.5px;
+    color: #44403c;
+    line-height: 1.35;
+  }
+
+  .search-item-actions {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-top: 2px;
+  }
+
+  .btn-xs {
+    border: 1px solid #cbd5e1;
+    background: #f8fafc;
+    color: #334155;
+    border-radius: 6px;
+    padding: 2px 6px;
+    font-size: 9.5px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.15s ease;
+  }
+
+  .btn-xs:hover {
+    background: #ffffff;
+    border-color: #ff7a2e;
+    color: #ea580c;
+  }
+
+  .search-item-domain {
+    font-size: 9.5px;
+    color: #94a3b8;
+  }
+
+  .fetch-result-card {
+    background: #ffffff;
+    border: 1px solid #dbeafe;
+    border-radius: 10px;
+    padding: 8px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.04);
+  }
+
+  .fetch-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+
+  .fetch-title {
+    font-size: 11.5px;
+    font-weight: 700;
+    color: #1e3a8a;
+  }
+
+  .fetch-summary-box {
+    background: #f0fdf4;
+    border: 1px solid #bbf7d0;
+    border-radius: 8px;
+    padding: 6px 8px;
+    font-size: 10.5px;
+    color: #166534;
+    line-height: 1.35;
+  }
+
+  .fetch-summary-box p {
+    margin: 2px 0 0 0;
+  }
+
+  .fetch-preview-box {
+    max-height: 100px;
+    overflow-y: auto;
+    background: #f8fafc;
+    border: 1px solid #e2e8f0;
+    border-radius: 6px;
+    padding: 6px;
+  }
+
+  .fetch-preview-box pre {
+    margin: 0;
+    font-family: inherit;
+    font-size: 10px;
+    white-space: pre-wrap;
+    word-break: break-word;
+    color: #475569;
   }
 </style>
