@@ -34,19 +34,48 @@
   let voiceOptions = COMPANION_VOICE_OPTIONS;
   let selectedVoice = $companionVoiceName || 'Ana';
 
-  // LM Studio Diagnostic & Test state
+  // Model Brain settings (Local vs 3rd Party API)
+  let editModelMode: 'local' | 'api' = $profileStore.modelMode || 'local';
+  let editLocalUrl = $profileStore.localUrl || 'http://localhost:1234/v1';
+  let editLocalModel = $profileStore.localModel || 'lfm3-audio-2b';
+  let editApiPreset: 'openai' | 'groq' | 'openrouter' | 'custom' = $profileStore.apiPreset || 'openai';
+  let editApiBaseUrl = $profileStore.apiBaseUrl || 'https://api.openai.com/v1';
+  let editApiKey = $profileStore.apiKey || '';
+  let editApiModel = $profileStore.apiModel || 'gpt-4o-mini';
+  let showApiKey = false;
+
+  // Diagnostic & Test state
   let lmStudioStatus: 'checking' | 'connected' | 'disconnected' = 'checking';
-  let lmStudioModel = 'lfm3-audio-2b';
+  let lmStudioModel = editModelMode === 'api' ? editApiModel : editLocalModel;
   let lmStudioPingResult = '';
   let isPinging = false;
   let isGeneratingIdea = false;
 
+  function applyApiPreset(preset: 'openai' | 'groq' | 'openrouter' | 'custom') {
+    editApiPreset = preset;
+    if (preset === 'openai') {
+      editApiBaseUrl = 'https://api.openai.com/v1';
+      editApiModel = 'gpt-4o-mini';
+    } else if (preset === 'groq') {
+      editApiBaseUrl = 'https://api.groq.com/openai/v1';
+      editApiModel = 'llama-3.3-70b-versatile';
+    } else if (preset === 'openrouter') {
+      editApiBaseUrl = 'https://openrouter.ai/api/v1';
+      editApiModel = 'meta-llama/llama-3.3-70b-instruct';
+    }
+  }
+
   async function checkLMStudioConnection() {
     lmStudioStatus = 'checking';
-    const res = await checkLMStudioStatus();
+    const res = await checkLMStudioStatus({
+      mode: editModelMode,
+      baseUrl: editModelMode === 'api' ? editApiBaseUrl : editLocalUrl,
+      apiKey: editApiKey,
+      model: editModelMode === 'api' ? editApiModel : editLocalModel,
+    });
     if (res.connected) {
       lmStudioStatus = 'connected';
-      lmStudioModel = res.model || 'lfm3-audio-2b';
+      lmStudioModel = res.model || (editModelMode === 'api' ? editApiModel : editLocalModel);
     } else {
       lmStudioStatus = 'disconnected';
     }
@@ -54,11 +83,18 @@
 
   async function pingLMStudio() {
     isPinging = true;
-    lmStudioPingResult = 'Querying LM Studio (lfm3-audio-2b)...';
+    const targetModel = editModelMode === 'api' ? editApiModel : editLocalModel;
+    lmStudioPingResult = `Querying ${editModelMode === 'api' ? '3rd Party API' : 'Local Model'} (${targetModel})...`;
     const res = await pingLMStudioInference(
       $profileStore.petName,
       $profileStore.userName,
-      lmStudioModel
+      targetModel,
+      {
+        mode: editModelMode,
+        baseUrl: editModelMode === 'api' ? editApiBaseUrl : editLocalUrl,
+        apiKey: editModelMode === 'api' ? editApiKey : '',
+        model: targetModel,
+      }
     );
     if (res.ok) {
       lmStudioStatus = 'connected';
@@ -67,7 +103,7 @@
       speakText(res.reply);
     } else {
       lmStudioStatus = 'disconnected';
-      lmStudioPingResult = `❌ Could not reach LM Studio (${res.error || 'offline'}). Ensure Local Server is running on port 1234.`;
+      lmStudioPingResult = `❌ Could not reach model (${res.error || 'offline'}). Verify endpoint URL, API key, and network.`;
     }
     isPinging = false;
   }
@@ -195,6 +231,13 @@
       waterReminderMinutes: Number(waterInterval) || 45,
       stretchReminderMinutes: Number(stretchInterval) || 60,
       remindersEnabled: remindersToggle,
+      modelMode: editModelMode,
+      localUrl: editLocalUrl.trim() || 'http://localhost:1234/v1',
+      localModel: editLocalModel.trim() || 'lfm3-audio-2b',
+      apiPreset: editApiPreset,
+      apiBaseUrl: editApiBaseUrl.trim() || 'https://api.openai.com/v1',
+      apiKey: editApiKey.trim(),
+      apiModel: editApiModel.trim() || 'gpt-4o-mini',
     });
     dispatch('close');
   }
@@ -540,23 +583,165 @@
           </span>
         </div>
 
-        <!-- LM Studio Live Diagnostic Card -->
+        <!-- Speech & LLM Brain Model Configuration -->
         <div class="setting-group lm-status-card">
-          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
-            <span class="setting-label" style="margin: 0;">LM Studio Model Brain</span>
+          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
+            <span class="setting-label" style="margin: 0; font-weight: 700;">🧠 Speech & LLM Brain Model</span>
             <span class="status-badge" class:online={lmStudioStatus === 'connected'} class:offline={lmStudioStatus === 'disconnected'}>
-              {lmStudioStatus === 'connected' ? `🟢 Connected (${lmStudioModel})` : '🔴 LM Studio Offline'}
+              {lmStudioStatus === 'connected' ? `🟢 Active (${lmStudioModel})` : '🔴 Offline / Unchecked'}
             </span>
           </div>
-          <p style="font-size: 11px; color: #666; margin: 0 0 8px 0;">
-            Target: <code>http://localhost:1234/v1</code> • Model: <code>{lmStudioModel}</code>
-          </p>
-          <div style="display: flex; gap: 8px;">
+
+          <!-- Mode Toggle: Local Model vs 3rd Party API -->
+          <div class="mode-toggle-group">
+            <button
+              type="button"
+              class="mode-toggle-btn"
+              class:selected={editModelMode === 'local'}
+              on:click={() => (editModelMode = 'local')}
+            >
+              🏠 Local Model (LM Studio / Ollama)
+            </button>
+            <button
+              type="button"
+              class="mode-toggle-btn"
+              class:selected={editModelMode === 'api'}
+              on:click={() => (editModelMode = 'api')}
+            >
+              ☁️ 3rd Party API (Cloud)
+            </button>
+          </div>
+
+          {#if editModelMode === 'local'}
+            <!-- Local Model Fields -->
+            <div class="model-fields-sub">
+              <div class="sub-field">
+                <label for="localUrlInput" class="sub-label">Local Endpoint Base URL</label>
+                <input
+                  id="localUrlInput"
+                  type="text"
+                  bind:value={editLocalUrl}
+                  placeholder="http://localhost:1234/v1"
+                  class="setting-input compact-input"
+                />
+                <span class="field-hint">LM Studio: <code>http://localhost:1234/v1</code> • Ollama: <code>http://localhost:11434/v1</code></span>
+              </div>
+
+              <div class="sub-field">
+                <label for="localModelInput" class="sub-label">Local Model ID</label>
+                <input
+                  id="localModelInput"
+                  type="text"
+                  bind:value={editLocalModel}
+                  placeholder="lfm3-audio-2b"
+                  class="setting-input compact-input"
+                />
+              </div>
+            </div>
+          {:else}
+            <!-- 3rd Party API Fields -->
+            <div class="model-fields-sub">
+              <div class="preset-pill-row">
+                <span class="sub-label" style="margin: 0; align-self: center;">Preset:</span>
+                <button
+                  type="button"
+                  class="preset-pill"
+                  class:active={editApiPreset === 'openai'}
+                  on:click={() => applyApiPreset('openai')}
+                >
+                  OpenAI
+                </button>
+                <button
+                  type="button"
+                  class="preset-pill"
+                  class:active={editApiPreset === 'groq'}
+                  on:click={() => applyApiPreset('groq')}
+                >
+                  ⚡ Groq
+                </button>
+                <button
+                  type="button"
+                  class="preset-pill"
+                  class:active={editApiPreset === 'openrouter'}
+                  on:click={() => applyApiPreset('openrouter')}
+                >
+                  OpenRouter
+                </button>
+                <button
+                  type="button"
+                  class="preset-pill"
+                  class:active={editApiPreset === 'custom'}
+                  on:click={() => applyApiPreset('custom')}
+                >
+                  Custom
+                </button>
+              </div>
+
+              <div class="sub-field">
+                <label for="apiBaseUrlInput" class="sub-label">API Base URL</label>
+                <input
+                  id="apiBaseUrlInput"
+                  type="text"
+                  bind:value={editApiBaseUrl}
+                  placeholder="https://api.openai.com/v1"
+                  class="setting-input compact-input"
+                />
+              </div>
+
+              <div class="sub-field">
+                <label for="apiKeyInput" class="sub-label">API Key</label>
+                <div style="display: flex; gap: 6px; align-items: center;">
+                  {#if showApiKey}
+                    <input
+                      id="apiKeyInput"
+                      type="text"
+                      bind:value={editApiKey}
+                      placeholder="sk-... or gsk_..."
+                      class="setting-input compact-input"
+                      style="flex: 1;"
+                    />
+                  {:else}
+                    <input
+                      id="apiKeyInput"
+                      type="password"
+                      bind:value={editApiKey}
+                      placeholder="sk-... or gsk_..."
+                      class="setting-input compact-input"
+                      style="flex: 1;"
+                    />
+                  {/if}
+                  <button
+                    type="button"
+                    class="btn-sm"
+                    on:click={() => (showApiKey = !showApiKey)}
+                    title={showApiKey ? 'Hide API key' : 'Show API key'}
+                  >
+                    {showApiKey ? '🙈' : '👁️'}
+                  </button>
+                </div>
+                <span class="field-hint">Stored locally on your Mac. Never transmitted to third parties.</span>
+              </div>
+
+              <div class="sub-field">
+                <label for="apiModelInput" class="sub-label">Model Name / ID</label>
+                <input
+                  id="apiModelInput"
+                  type="text"
+                  bind:value={editApiModel}
+                  placeholder="gpt-4o-mini or llama-3.3-70b-versatile"
+                  class="setting-input compact-input"
+                />
+              </div>
+            </div>
+          {/if}
+
+          <!-- Diagnostic & Test action bar -->
+          <div style="display: flex; gap: 8px; margin-top: 10px;">
             <button type="button" class="btn-sm primary" on:click={pingLMStudio} disabled={isPinging}>
-              {isPinging ? 'Pinging LFM3...' : '⚡ Test LFM3 Inference'}
+              {isPinging ? 'Pinging Model...' : `⚡ Test ${editModelMode === 'api' ? 'API' : 'Local'} Inference`}
             </button>
             <button type="button" class="btn-sm" on:click={checkLMStudioConnection}>
-              🔄 Refresh
+              🔄 Check Status
             </button>
           </div>
           {#if lmStudioPingResult}
@@ -1235,6 +1420,100 @@
     border-radius: 12px;
     padding: 10px;
     margin-top: 4px;
+  }
+
+  .mode-toggle-group {
+    display: flex;
+    gap: 6px;
+    background: #f3f4f6;
+    padding: 3px;
+    border-radius: 8px;
+    margin-bottom: 10px;
+  }
+
+  .mode-toggle-btn {
+    flex: 1;
+    border: none;
+    background: transparent;
+    padding: 5px 8px;
+    font-size: 10px;
+    font-weight: 600;
+    color: #4b5563;
+    border-radius: 6px;
+    cursor: pointer;
+    transition: all 0.15s ease;
+  }
+
+  .mode-toggle-btn.selected {
+    background: #ffffff;
+    color: #ff7a2e;
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.08);
+  }
+
+  .model-fields-sub {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .sub-field {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .sub-label {
+    font-size: 10.5px;
+    font-weight: 600;
+    color: #4b5563;
+  }
+
+  .field-hint {
+    font-size: 9.5px;
+    color: #9ca3af;
+  }
+
+  .field-hint code {
+    background: #f3f4f6;
+    padding: 1px 4px;
+    border-radius: 3px;
+    color: #374151;
+  }
+
+  .compact-input {
+    font-size: 11px !important;
+    padding: 4px 8px !important;
+  }
+
+  .preset-pill-row {
+    display: flex;
+    gap: 5px;
+    align-items: center;
+    flex-wrap: wrap;
+    margin-bottom: 2px;
+  }
+
+  .preset-pill {
+    border: 1px solid #e5e7eb;
+    background: #ffffff;
+    border-radius: 999px;
+    padding: 2px 8px;
+    font-size: 10px;
+    font-weight: 600;
+    color: #4b5563;
+    cursor: pointer;
+    transition: all 0.15s ease;
+  }
+
+  .preset-pill:hover {
+    border-color: #fed7aa;
+    color: #ea580c;
+  }
+
+  .preset-pill.active {
+    background: #fff7ed;
+    border-color: #ff7a2e;
+    color: #ea580c;
   }
 
   .status-badge {

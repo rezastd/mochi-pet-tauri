@@ -1,4 +1,13 @@
+import { profileStore } from './profile';
+
 const MOCHI_SERVER_HTTP = 'http://localhost:8765';
+
+export interface ModelQueryOptions {
+  mode?: 'local' | 'api';
+  baseUrl?: string;
+  apiKey?: string;
+  model?: string;
+}
 
 export function safeUserName(userName: string, petName: string): string {
   const u = (userName || 'Friend').trim();
@@ -10,7 +19,7 @@ export function safeUserName(userName: string, petName: string): string {
 }
 
 /**
- * Prevents small 2B models from greeting the user with the pet's own name
+ * Prevents small models from greeting the user with the companion's own name
  * (e.g. "Hi Matcha!" -> "Hi <userName>!").
  */
 export function fixSelfAddressing(text: string, petName: string, userName: string): string {
@@ -32,45 +41,85 @@ export function fixSelfAddressing(text: string, petName: string, userName: strin
   return cleaned;
 }
 
-export async function checkLMStudioStatus(): Promise<{
+function resolveModelConfig(opts?: ModelQueryOptions) {
+  const p = profileStore.getSnapshot();
+  const mode = opts?.mode || p.modelMode || 'local';
+  if (mode === 'api') {
+    return {
+      mode: 'api' as const,
+      baseUrl: (opts?.baseUrl || p.apiBaseUrl || 'https://api.openai.com/v1').replace(/\/+$/, ''),
+      apiKey: opts?.apiKey !== undefined ? opts.apiKey : p.apiKey,
+      model: opts?.model || p.apiModel || 'gpt-4o-mini',
+    };
+  }
+  return {
+    mode: 'local' as const,
+    baseUrl: (opts?.baseUrl || p.localUrl || 'http://localhost:1234/v1').replace(/\/+$/, ''),
+    apiKey: '',
+    model: opts?.model || p.localModel || 'lfm3-audio-2b',
+  };
+}
+
+export async function checkLMStudioStatus(opts?: ModelQueryOptions): Promise<{
   connected: boolean;
   model: string;
   models: string[];
 }> {
-  // 1. Try via Mochi Python Server (http://localhost:8765/health) - CORS enabled
+  const cfg = resolveModelConfig(opts);
+
+  if (cfg.mode === 'api') {
+    // If an API key is set, check with a lightweight model list or ping
+    if (!cfg.apiKey.trim()) {
+      return { connected: false, model: cfg.model, models: [] };
+    }
+    try {
+      const resp = await fetch(`${cfg.baseUrl}/models`, {
+        headers: { Authorization: `Bearer ${cfg.apiKey.trim()}` },
+      });
+      if (resp.ok) {
+        const data = await resp.json();
+        const models: string[] = (data.data || []).map((m: any) => m.id).filter(Boolean);
+        return { connected: true, model: cfg.model, models };
+      }
+    } catch {}
+    return { connected: false, model: cfg.model, models: [] };
+  }
+
+  // 1. Try via Mochi Python Server (http://localhost:8765/health)
   try {
     const resp = await fetch(`${MOCHI_SERVER_HTTP}/health`);
     if (resp.ok) {
       const data = await resp.json();
       if (data.lm_studio_connected) {
         const models: string[] = data.models || [];
-        const model = models.includes('lfm3-audio-2b')
-          ? 'lfm3-audio-2b'
-          : data.model || models[0] || 'lfm3-audio-2b';
+        const model = models.includes(cfg.model)
+          ? cfg.model
+          : data.model || models[0] || cfg.model;
         return { connected: true, model, models };
       }
     }
   } catch {}
 
-  // 2. Try via Tauri Rust backend (zero CORS, no OPTIONS preflight)
+  // 2. Try via Tauri Rust backend (zero CORS)
   try {
     const { invoke } = await import('@tauri-apps/api/core');
-    const raw = await invoke<string>('lm_studio_models', {});
+    const raw = await invoke<string>('lm_studio_models', { baseUrl: cfg.baseUrl });
     const data = JSON.parse(raw);
     const models: string[] = (data.data || []).map((m: any) => m.id).filter(Boolean);
     if (models.length > 0) {
-      const model = models.includes('lfm3-audio-2b') ? 'lfm3-audio-2b' : models[0];
+      const model = models.includes(cfg.model) ? cfg.model : models[0];
       return { connected: true, model, models };
     }
   } catch {}
 
-  return { connected: false, model: 'lfm3-audio-2b', models: [] };
+  return { connected: false, model: cfg.model, models: [] };
 }
 
 export async function pingLMStudioInference(
   petName: string,
   userName: string,
-  model = 'lfm3-audio-2b'
+  model?: string,
+  options?: ModelQueryOptions
 ): Promise<{
   ok: boolean;
   elapsedSec: string;
@@ -78,6 +127,7 @@ export async function pingLMStudioInference(
   reply: string;
   error?: string;
 }> {
+  const cfg = resolveModelConfig({ ...options, model: model || options?.model });
   const targetUser = safeUserName(userName, petName);
   const start = Date.now();
 
@@ -86,7 +136,13 @@ export async function pingLMStudioInference(
     const resp = await fetch(`${MOCHI_SERVER_HTTP}/api/ping`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ user_name: targetUser, pet_name: petName }),
+      body: JSON.stringify({
+        user_name: targetUser,
+        pet_name: petName,
+        base_url: cfg.baseUrl,
+        api_key: cfg.apiKey,
+        model: cfg.model,
+      }),
     });
     if (resp.ok) {
       const data = await resp.json();
@@ -95,18 +151,18 @@ export async function pingLMStudioInference(
         return {
           ok: true,
           elapsedSec: String(data.elapsed_sec ?? ((Date.now() - start) / 1000).toFixed(2)),
-          model: data.model || model,
+          model: data.model || cfg.model,
           reply,
         };
       }
     }
   } catch {}
 
-  // 2. Try via Tauri Rust backend (curl POST, zero CORS preflight)
+  // 2. Try via Tauri Rust backend (curl POST with optional auth header)
   try {
     const { invoke } = await import('@tauri-apps/api/core');
     const payload = {
-      model,
+      model: cfg.model,
       messages: [
         {
           role: 'system',
@@ -115,15 +171,17 @@ export async function pingLMStudioInference(
         { role: 'user', content: `Hey ${petName}!` },
         {
           role: 'assistant',
-          content: `Hi ${targetUser}! I'm ${petName}, and I'm running live on LM Studio for you!`,
+          content: `Hi ${targetUser}! I'm ${petName}, ready and running live for you!`,
         },
-        { role: 'user', content: 'Ping! Confirm you are running live from LM Studio!' },
+        { role: 'user', content: 'Ping! Confirm you are live and ready!' },
       ],
       max_tokens: 45,
       temperature: 0.7,
     };
     const raw = await invoke<string>('lm_studio_chat', {
       payloadJson: JSON.stringify(payload),
+      baseUrl: cfg.baseUrl,
+      apiKey: cfg.apiKey || null,
     });
     const elapsedSec = ((Date.now() - start) / 1000).toFixed(2);
     const data = JSON.parse(raw);
@@ -131,7 +189,7 @@ export async function pingLMStudioInference(
       return {
         ok: false,
         elapsedSec,
-        model,
+        model: cfg.model,
         reply: '',
         error: typeof data.error === 'string' ? data.error : JSON.stringify(data.error),
       };
@@ -145,14 +203,14 @@ export async function pingLMStudioInference(
     return {
       ok: true,
       elapsedSec,
-      model: data.model || model,
+      model: data.model || cfg.model,
       reply: cleanReply,
     };
   } catch (err: any) {
     return {
       ok: false,
       elapsedSec: ((Date.now() - start) / 1000).toFixed(2),
-      model,
+      model: cfg.model,
       reply: '',
       error: err?.message || String(err),
     };
@@ -164,8 +222,10 @@ export async function queryLMStudioBackend(
   petName: string,
   userName: string,
   systemOverride?: string,
-  maxTokens = 90
+  maxTokens = 90,
+  options?: ModelQueryOptions
 ): Promise<{ ok: boolean; text: string; model: string }> {
+  const cfg = resolveModelConfig(options);
   const targetUser = safeUserName(userName, petName);
 
   // 1. Try Mochi Python Server (/api/chat) if no custom systemOverride
@@ -178,6 +238,9 @@ export async function queryLMStudioBackend(
           prompt,
           pet_name: petName,
           user_name: targetUser,
+          base_url: cfg.baseUrl,
+          api_key: cfg.apiKey,
+          model: cfg.model,
         }),
       });
       if (resp.ok) {
@@ -186,22 +249,22 @@ export async function queryLMStudioBackend(
           return {
             ok: true,
             text: fixSelfAddressing(data.text, petName, targetUser),
-            model: data.source || 'LM Studio (lfm3-audio-2b)',
+            model: data.source || `${cfg.mode === 'api' ? 'API' : 'LM Studio'} (${cfg.model})`,
           };
         }
       }
     } catch {}
   }
 
-  // 2. Try Tauri Rust backend (lm_studio_chat)
+  // 2. Try Tauri Rust backend (curl POST, supporting both local and 3rd-party auth)
   try {
     const { invoke } = await import('@tauri-apps/api/core');
     const sysPrompt =
       systemOverride ||
-      `Your name is ${petName}. You are a sweet, cute desktop pet companion for ${targetUser}. CRITICAL: Your name is ${petName}, and the human's name is ${targetUser}. When ${targetUser} says 'Hey ${petName}', greet them back as 'Hi ${targetUser}!' — NEVER call the human ${petName}! Reply in 1 short, cheerful sentence.`;
+      `Your name is ${petName}. You are a sweet, cute desktop companion for ${targetUser}. CRITICAL: Your name is ${petName}, and the human's name is ${targetUser}. When ${targetUser} says 'Hey ${petName}', greet them back as 'Hi ${targetUser}!' — NEVER call the human ${petName}! Reply in 1 short, cheerful sentence.`;
 
     const payload = {
-      model: 'lfm3-audio-2b',
+      model: cfg.model,
       messages: [
         { role: 'system', content: sysPrompt },
         { role: 'user', content: `Hey ${petName}!` },
@@ -217,6 +280,8 @@ export async function queryLMStudioBackend(
 
     const raw = await invoke<string>('lm_studio_chat', {
       payloadJson: JSON.stringify(payload),
+      baseUrl: cfg.baseUrl,
+      apiKey: cfg.apiKey || null,
     });
     const data = JSON.parse(raw);
     const content = data.choices?.[0]?.message?.content?.trim() || '';
@@ -226,14 +291,15 @@ export async function queryLMStudioBackend(
         petName,
         targetUser
       );
+      const prefix = cfg.mode === 'api' ? 'API' : 'LM Studio';
       return {
         ok: true,
         text: cleaned,
-        model: `LM Studio (${data.model || 'lfm3-audio-2b'})`,
+        model: `${prefix} (${data.model || cfg.model})`,
       };
     }
   } catch (e) {
-    console.warn('LM Studio backend query error:', e);
+    console.warn('Model query error:', e);
   }
 
   return {

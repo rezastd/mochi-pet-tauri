@@ -2,6 +2,8 @@ import { writable, get } from 'svelte/store';
 
 /** Which companion character is rendered on the desktop. */
 export type AvatarType = 'mochi' | 'anime';
+export type ModelMode = 'local' | 'api';
+export type ApiPreset = 'openai' | 'groq' | 'openrouter' | 'custom';
 
 export interface UserProfile {
   petName: string;
@@ -12,6 +14,14 @@ export interface UserProfile {
   remindersEnabled: boolean;
   theme: 'cozy' | 'matcha' | 'sakura';
   avatar: AvatarType;
+  // Speech & LLM Brain Model Configuration:
+  modelMode: ModelMode;
+  localUrl: string;
+  localModel: string;
+  apiPreset: ApiPreset;
+  apiBaseUrl: string;
+  apiKey: string;
+  apiModel: string;
 }
 
 const STORAGE_KEY = 'mochi_user_profile_v1';
@@ -25,6 +35,13 @@ const defaultProfile: UserProfile = {
   remindersEnabled: true,
   theme: 'cozy',
   avatar: 'mochi',
+  modelMode: 'local',
+  localUrl: 'http://localhost:1234/v1',
+  localModel: 'lfm3-audio-2b',
+  apiPreset: 'openai',
+  apiBaseUrl: 'https://api.openai.com/v1',
+  apiKey: '',
+  apiModel: 'gpt-4o-mini',
 };
 
 function loadProfile(): UserProfile {

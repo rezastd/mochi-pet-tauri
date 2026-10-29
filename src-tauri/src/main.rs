@@ -167,27 +167,38 @@ async fn lm_studio_models(base_url: Option<String>) -> Result<String, String> {
 }
 
 #[tauri::command]
-async fn lm_studio_chat(payload_json: String, base_url: Option<String>) -> Result<String, String> {
+async fn lm_studio_chat(
+    payload_json: String,
+    base_url: Option<String>,
+    api_key: Option<String>,
+) -> Result<String, String> {
     let url = format!("{}/chat/completions", base_url.unwrap_or_else(|| "http://localhost:1234/v1".to_string()));
-    let output = std::process::Command::new("curl")
-        .arg("-s")
+    let mut cmd = std::process::Command::new("curl");
+    cmd.arg("-s")
         .arg("--max-time")
-        .arg("15")
+        .arg("20")
         .arg("-X")
         .arg("POST")
         .arg(&url)
         .arg("-H")
-        .arg("Content-Type: application/json")
-        .arg("-d")
-        .arg(&payload_json)
-        .output()
-        .map_err(|e| e.to_string())?;
+        .arg("Content-Type: application/json");
+
+    if let Some(key) = api_key {
+        let trimmed = key.trim();
+        if !trimmed.is_empty() {
+            cmd.arg("-H").arg(format!("Authorization: Bearer {}", trimmed));
+        }
+    }
+
+    cmd.arg("-d").arg(&payload_json);
+
+    let output = cmd.output().map_err(|e| e.to_string())?;
     if !output.status.success() {
-        return Err("Failed to query LM Studio chat completions".to_string());
+        return Err("Failed to query model chat completions".to_string());
     }
     let body = String::from_utf8_lossy(&output.stdout).to_string();
     if body.trim().is_empty() {
-        return Err("Empty response from LM Studio".to_string());
+        return Err("Empty response from model API".to_string());
     }
     Ok(body)
 }

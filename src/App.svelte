@@ -134,6 +134,24 @@
     speakText(clean);
   }
 
+  function getActiveModelConfig() {
+    const p = $profileStore;
+    if (p.modelMode === 'api') {
+      return {
+        mode: 'api',
+        base_url: p.apiBaseUrl,
+        api_key: p.apiKey,
+        model: p.apiModel,
+      };
+    }
+    return {
+      mode: 'local',
+      base_url: p.localUrl,
+      api_key: '',
+      model: p.localModel,
+    };
+  }
+
   const LFM3_WS_URL = 'ws://localhost:8765';
 
   function connectLFM3() {
@@ -145,13 +163,14 @@
         isConnected = true;
         const targetUser = safeUserName($profileStore.userName, $profileStore.petName);
         if (!statusText) {
-          statusText = `${$profileStore.petName} is listening! Powered by LFM3, ${targetUser}! 🍡`;
+          statusText = `${$profileStore.petName} is listening! Powered by ${$profileStore.modelMode === 'api' ? $profileStore.apiModel : $profileStore.localModel}, ${targetUser}! 🍡`;
         }
         ws?.send(
           JSON.stringify({
             type: 'handshake',
             pet_name: $profileStore.petName,
             user_name: targetUser,
+            model_config: getActiveModelConfig(),
           })
         );
       };
@@ -293,6 +312,7 @@
           text: text,
           pet_name: $profileStore.petName,
           user_name: targetUser,
+          model_config: getActiveModelConfig(),
         })
       );
       pendingReplyTimer = window.setTimeout(() => {

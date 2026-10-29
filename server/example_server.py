@@ -255,11 +255,22 @@ def extract_actions_and_clean(content: str, user_name: str, pet_name: str) -> Tu
 
     return clean_text, action, pet_mood
 
-def query_lm_studio_sync(prompt: str, user_name: str, pet_name: str, history: list) -> Tuple[str, Optional[Dict[str, Any]], str]:
-    """Queries LM Studio OpenAI-compatible endpoint for lfm3-audio-2b with structured companion persona."""
+def query_lm_studio_sync(
+    prompt: str,
+    user_name: str,
+    pet_name: str,
+    history: list,
+    base_url: Optional[str] = None,
+    api_key: Optional[str] = None,
+    model_name: Optional[str] = None,
+) -> Tuple[str, Optional[Dict[str, Any]], str]:
+    """Queries OpenAI-compatible chat completion endpoint (local LM Studio, Ollama, or 3rd party API)."""
     target_user = safe_user_name(user_name, pet_name)
+    target_url = (base_url or args.lm_studio_url).rstrip("/")
+    target_model = model_name or args.model
+
     system_prompt = (
-        f"Your name is {pet_name}. You are a cute, sweet, cozy desktop pet companion.\n"
+        f"Your name is {pet_name}. You are a cute, sweet, cozy desktop companion.\n"
         f"The human user talking to you is named {target_user}.\n"
         f"CRITICAL IDENTITY RULE: YOUR name is {pet_name}. The human's name is {target_user}. "
         f"When {target_user} says 'Hey {pet_name}' or 'Hi {pet_name}', they are calling YOUR name! "
@@ -276,7 +287,6 @@ def query_lm_studio_sync(prompt: str, user_name: str, pet_name: str, history: li
         f"   - Log mood / wrap up work: [ACTION: log_mood {{\"mood\": \"great|calm|tired|stressed|overwhelmed\", \"note\": \"...\"}}]\n"
     )
 
-    # 1-shot example prevents 2B model from mirroring "Hey Matcha" -> "Hi Matcha"
     messages = [
         {"role": "system", "content": system_prompt},
         {"role": "user", "content": f"Hey {pet_name}!"},
@@ -288,19 +298,26 @@ def query_lm_studio_sync(prompt: str, user_name: str, pet_name: str, history: li
     messages.append({"role": "user", "content": prompt})
 
     payload = {
-        "model": args.model,
+        "model": target_model,
         "messages": messages,
         "max_tokens": 90,
         "temperature": 0.7,
     }
 
+    headers = {
+        "Content-Type": "application/json",
+        "User-Agent": "MochiPet/1.0",
+    }
+    if api_key and api_key.strip():
+        headers["Authorization"] = f"Bearer {api_key.strip()}"
+
     req = urllib.request.Request(
-        f"{args.lm_studio_url}/chat/completions",
+        f"{target_url}/chat/completions",
         data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json", "User-Agent": "MochiPet/1.0"}
+        headers=headers,
     )
 
-    with urllib.request.urlopen(req, timeout=12.0) as resp:
+    with urllib.request.urlopen(req, timeout=15.0) as resp:
         res_data = json.loads(resp.read().decode("utf-8"))
         raw_text = res_data["choices"][0]["message"]["content"]
         clean_text, action, mood = extract_actions_and_clean(raw_text, target_user, pet_name)
@@ -318,6 +335,9 @@ async def handle_client_ws(ws: WebSocket):
     current_barge_in = False
     last_speech_text = ""
     last_speech_time = 0.0
+    session_base_url = None
+    session_api_key = None
+    session_model = None
 
     try:
         while True:
@@ -327,6 +347,13 @@ async def handle_client_ws(ws: WebSocket):
                 try:
                     payload = json.loads(message["text"])
                     msg_type = payload.get("type")
+
+                    # Extract session model configuration if provided by client
+                    m_cfg = payload.get("model_config")
+                    if isinstance(m_cfg, dict):
+                        session_base_url = m_cfg.get("base_url") or session_base_url
+                        session_api_key = m_cfg.get("api_key") or session_api_key
+                        session_model = m_cfg.get("model") or session_model
 
                     if msg_type == "handshake":
                         user_name = payload.get("user_name") or user_name
@@ -363,24 +390,37 @@ async def handle_client_ws(ws: WebSocket):
                         pet_mood = "happy"
                         source = "local-rule"
 
+                        # Determine whether we are querying local LM Studio or 3rd party API
+                        active_base = session_base_url or args.lm_studio_url
+                        active_key = session_api_key
+                        active_model = session_model or args.model
+                        is_cloud_api = bool(active_key and active_key.strip())
+
                         if not args.mock:
-                            if not lm_studio_available:
-                                check_lm_studio(args.lm_studio_url, args.model)
-                            if lm_studio_available:
-                                try:
-                                    print(f"🚀 [Mochi Server] Querying LM Studio ({args.model}) for: '{user_utterance}'")
-                                    clean_text, act, detected_mood = await asyncio.to_thread(
-                                        query_lm_studio_sync, user_utterance, target_user, pet_name, chat_history
-                                    )
-                                    reply_text = clean_text
-                                    action = act
-                                    pet_mood = detected_mood
-                                    source = f"LM Studio ({args.model})"
-                                    chat_history.append({"role": "user", "content": user_utterance})
-                                    chat_history.append({"role": "assistant", "content": clean_text})
-                                    print(f"✨ [Mochi Server] LM Studio replied: '{reply_text}'")
-                                except Exception as lm_err:
-                                    print(f"[Mochi Server] LM Studio error ({lm_err}), fallback.")
+                            if not is_cloud_api:
+                                if not lm_studio_available:
+                                    check_lm_studio(active_base, active_model)
+                            try:
+                                print(f"🚀 [Mochi Server] Querying model ({active_model}) at {active_base} for: '{user_utterance}'")
+                                clean_text, act, detected_mood = await asyncio.to_thread(
+                                    query_lm_studio_sync,
+                                    user_utterance,
+                                    target_user,
+                                    pet_name,
+                                    chat_history,
+                                    active_base,
+                                    active_key,
+                                    active_model,
+                                )
+                                reply_text = clean_text
+                                action = act
+                                pet_mood = detected_mood
+                                source = f"API ({active_model})" if is_cloud_api else f"LM Studio ({active_model})"
+                                chat_history.append({"role": "user", "content": user_utterance})
+                                chat_history.append({"role": "assistant", "content": clean_text})
+                                print(f"✨ [Mochi Server] Model replied: '{reply_text}'")
+                            except Exception as lm_err:
+                                print(f"[Mochi Server] Model query error ({lm_err}), fallback.")
 
                         if not reply_text:
                             lower = user_utterance.lower()
@@ -498,27 +538,33 @@ async def api_tts(payload: dict):
 async def api_ping(payload: dict = {}):
     user_name = safe_user_name(payload.get("user_name", "Friend"), payload.get("pet_name", "Mochi"))
     pet_name = (payload.get("pet_name") or "Mochi").strip()
+    base_url = payload.get("base_url")
+    api_key = payload.get("api_key")
+    model = payload.get("model") or args.model
     t0 = time.time()
     try:
         clean_text, _, _ = await asyncio.to_thread(
             query_lm_studio_sync,
-            f"Hi {pet_name}! Confirm you are live on LM Studio!",
+            f"Hi {pet_name}! Confirm you are live and ready to chat!",
             user_name,
             pet_name,
             [],
+            base_url,
+            api_key,
+            model,
         )
         elapsed = round(time.time() - t0, 2)
         return {
             "ok": True,
             "elapsed_sec": elapsed,
-            "model": args.model,
+            "model": model,
             "reply": clean_text,
         }
     except Exception as e:
         return {
             "ok": False,
             "error": str(e),
-            "model": args.model,
+            "model": model,
         }
 
 @app.post("/api/chat")
@@ -527,23 +573,33 @@ async def api_chat(payload: dict):
     pet_name = (payload.get("pet_name") or "Mochi").strip()
     user_name = safe_user_name(payload.get("user_name", "Friend"), pet_name)
     history = payload.get("history", [])
+    base_url = payload.get("base_url")
+    api_key = payload.get("api_key")
+    model = payload.get("model") or args.model
+    is_cloud_api = bool(api_key and api_key.strip())
 
     if not args.mock:
-        if not lm_studio_available:
-            check_lm_studio(args.lm_studio_url, args.model)
-        if lm_studio_available:
-            try:
-                clean_text, action, mood = await asyncio.to_thread(
-                    query_lm_studio_sync, prompt, user_name, pet_name, history
-                )
-                return {
-                    "text": clean_text,
-                    "action": action,
-                    "mood": mood,
-                    "source": f"LM Studio ({args.model})",
-                }
-            except Exception as e:
-                print(f"[Mochi Server] /api/chat LM Studio error: {e}")
+        if not is_cloud_api and not lm_studio_available:
+            check_lm_studio(base_url or args.lm_studio_url, model)
+        try:
+            clean_text, action, mood = await asyncio.to_thread(
+                query_lm_studio_sync,
+                prompt,
+                user_name,
+                pet_name,
+                history,
+                base_url,
+                api_key,
+                model,
+            )
+            return {
+                "text": clean_text,
+                "action": action,
+                "mood": mood,
+                "source": f"API ({model})" if is_cloud_api else f"LM Studio ({model})",
+            }
+        except Exception as e:
+            print(f"[Mochi Server] /api/chat model query error: {e}")
 
     return {
         "text": f"Hi {user_name}! I'm {pet_name}, right here with you! 🍡",

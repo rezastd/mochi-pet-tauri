@@ -37,6 +37,7 @@
   let now = Date.now();
   let blinking = false;
   let mouthOpen = false;
+  let isSquashing = false;
   let tiltX = 0;
   let tiltY = 0;
 
@@ -113,6 +114,11 @@
       hearts = hearts.filter((h) => h.id !== id);
     }, 1200);
 
+    isSquashing = true;
+    setTimeout(() => {
+      isSquashing = false;
+    }, 450);
+
     petBoostUntil = Date.now() + 1800;
     now = Date.now();
     dispatch('pet');
@@ -175,11 +181,16 @@
       <div class="sound-wave wave-2"></div>
     {/if}
 
-    <div class="figure-stage" style="transform: perspective(650px) rotateX({tiltX * 0.5}deg) rotateY({tiltY * 0.7}deg);">
+    <div
+      class="figure-stage"
+      class:squashing={isSquashing}
+      style="transform: perspective(650px) rotateX({tiltX * 0.4}deg) rotateY({tiltY * 0.6}deg);"
+    >
       {#if failed}
         <div class="fallback">🌸<span>Anime avatar images missing</span></div>
       {:else}
-        <div class="breathe">
+        <!-- 1. Main Body Layer (Head, Torso, Skirt, Legs down to ankles) -->
+        <div class="body-layer breathe">
           {#each FRAMES as f (f)}
             {#if loaded[f]}
               <img
@@ -192,6 +203,36 @@
               />
             {/if}
           {/each}
+        </div>
+
+        <!-- 2. Dynamic Conversational Arms & Hands Layer -->
+        <div class="arms-layer">
+          <img
+            src="{BASE}/{activeFrame}.png"
+            alt="{name} arms"
+            class="frame visible instant"
+            draggable="false"
+          />
+        </div>
+
+        <!-- 3. Left Foot (Shoe & Ankle) Layer with Weight Shift -->
+        <div class="foot-left">
+          <img
+            src="{BASE}/idle.png"
+            alt="{name} left foot"
+            class="frame visible instant"
+            draggable="false"
+          />
+        </div>
+
+        <!-- 4. Right Foot (Shoe & Ankle) Layer with Rhythmic Toe Tapping -->
+        <div class="foot-right">
+          <img
+            src="{BASE}/idle.png"
+            alt="{name} right foot"
+            class="frame visible instant"
+            draggable="false"
+          />
         </div>
       {/if}
     </div>
@@ -261,6 +302,10 @@
     filter: drop-shadow(0 8px 18px rgba(0, 0, 0, 0.22));
   }
 
+  .figure-stage.squashing {
+    animation: squashBounce 0.45s cubic-bezier(0.34, 1.56, 0.64, 1) !important;
+  }
+
   .speaking .figure-stage {
     filter:
       drop-shadow(0 0 12px rgba(16, 185, 129, 0.55))
@@ -271,6 +316,67 @@
     filter:
       drop-shadow(0 0 14px rgba(59, 130, 246, 0.6))
       drop-shadow(0 8px 18px rgba(0, 0, 0, 0.22));
+  }
+
+  /* --- 1. Main Body Layer (Head, Torso, Skirt, Legs down to ankles) --- */
+  .body-layer {
+    position: absolute;
+    inset: 0;
+    clip-path: polygon(0% 0%, 100% 0%, 100% 92.5%, 0% 92.5%);
+  }
+
+  /* --- 2. Arms & Hands Layer with Conversational Gesturing --- */
+  .arms-layer {
+    position: absolute;
+    inset: 0;
+    clip-path: polygon(6% 26%, 94% 26%, 94% 53.5%, 6% 53.5%);
+    transform-origin: 50% 30%;
+    animation: armsBreathe 4.6s ease-in-out infinite;
+    pointer-events: none;
+  }
+
+  .speaking .arms-layer {
+    animation: armsSpeakingGesture 0.85s ease-in-out infinite alternate !important;
+  }
+
+  .listening .arms-layer {
+    animation: armsListening 2.4s ease-in-out infinite alternate !important;
+  }
+
+  .excited .arms-layer {
+    animation: armsExcited 0.5s ease-in-out infinite alternate !important;
+  }
+
+  /* --- 3. Left Foot (Shoe & Ankle) Layer with Weight Shift --- */
+  .foot-left {
+    position: absolute;
+    inset: 0;
+    clip-path: polygon(29% 91.5%, 50.8% 91.5%, 50.8% 100%, 29% 100%);
+    transform-origin: 40% 92%;
+    animation: leftFootIdle 8s ease-in-out infinite;
+    pointer-events: none;
+  }
+
+  .excited .foot-left {
+    animation: leftFootHappyStep 0.6s ease-in-out infinite alternate !important;
+  }
+
+  /* --- 4. Right Foot (Shoe & Ankle) Layer with Rhythmic Toe Tapping --- */
+  .foot-right {
+    position: absolute;
+    inset: 0;
+    clip-path: polygon(50.2% 91.5%, 72% 91.5%, 72% 100%, 50.2% 100%);
+    transform-origin: 60% 92%;
+    animation: rightFootTap 5.5s ease-in-out infinite;
+    pointer-events: none;
+  }
+
+  .listening .foot-right {
+    animation: rightFootTapFast 2.2s ease-in-out infinite !important;
+  }
+
+  .excited .foot-right {
+    animation: rightFootHappyStep 0.6s ease-in-out infinite alternate !important;
   }
 
   .breathe {
@@ -416,5 +522,123 @@
   @keyframes blink {
     0%, 100% { opacity: 1; }
     50% { opacity: 0.3; }
+  }
+
+  /* --- Keyframes for Headpat Squash & Body Spring --- */
+  @keyframes squashBounce {
+    0% { transform: scale(1, 1); }
+    30% { transform: scale(1.04, 0.93) translateY(6px); }
+    70% { transform: scale(0.97, 1.05) translateY(-8px); }
+    100% { transform: scale(1, 1) translateY(0); }
+  }
+
+  /* --- Keyframes for Foot Tapping and Stepping --- */
+  @keyframes rightFootTap {
+    0%, 15%, 38%, 100% {
+      transform: rotate(0deg) translateY(0);
+    }
+    5% {
+      transform: rotate(-3.5deg) translateY(-3px);
+    }
+    10% {
+      transform: rotate(-0.5deg) translateY(0);
+    }
+    20% {
+      transform: rotate(-4deg) translateY(-3.5px);
+    }
+    26% {
+      transform: rotate(-0.5deg) translateY(0);
+    }
+    32% {
+      transform: rotate(-3deg) translateY(-2.5px);
+    }
+  }
+
+  @keyframes rightFootTapFast {
+    0%, 40%, 100% {
+      transform: rotate(0deg) translateY(0);
+    }
+    10% {
+      transform: rotate(-4.5deg) translateY(-4px);
+    }
+    18% {
+      transform: rotate(-0.5deg) translateY(0);
+    }
+    26% {
+      transform: rotate(-4.5deg) translateY(-4px);
+    }
+    34% {
+      transform: rotate(0deg) translateY(0);
+    }
+  }
+
+  @keyframes leftFootIdle {
+    0%, 100% {
+      transform: rotate(0deg) translateY(0);
+    }
+    45% {
+      transform: rotate(1.2deg) translateY(-1px);
+    }
+    55% {
+      transform: rotate(0deg) translateY(0);
+    }
+  }
+
+  @keyframes leftFootHappyStep {
+    0% {
+      transform: translateY(0) rotate(0deg);
+    }
+    100% {
+      transform: translateY(-4px) rotate(2deg);
+    }
+  }
+
+  @keyframes rightFootHappyStep {
+    0% {
+      transform: translateY(-4px) rotate(-2deg);
+    }
+    100% {
+      transform: translateY(0) rotate(0deg);
+    }
+  }
+
+  /* --- Keyframes for Arm & Hand Gesturing --- */
+  @keyframes armsBreathe {
+    0%, 100% {
+      transform: translateY(0) scale(1, 1);
+    }
+    50% {
+      transform: translateY(-2px) scale(1.012, 1.018);
+    }
+  }
+
+  @keyframes armsSpeakingGesture {
+    0% {
+      transform: translateY(0) rotate(-1.5deg) scale(1, 1);
+    }
+    50% {
+      transform: translateY(-5px) rotate(0.8deg) scale(1.025, 1.02);
+    }
+    100% {
+      transform: translateY(-1.5px) rotate(1.8deg) scale(1.01, 1.01);
+    }
+  }
+
+  @keyframes armsListening {
+    0%, 100% {
+      transform: translateY(-1px) scale(1, 1);
+    }
+    50% {
+      transform: translateY(-3.5px) scale(1.015, 1.02);
+    }
+  }
+
+  @keyframes armsExcited {
+    0% {
+      transform: translateY(0) scale(1, 1);
+    }
+    100% {
+      transform: translateY(-6px) scale(1.03, 1.03);
+    }
   }
 </style>
