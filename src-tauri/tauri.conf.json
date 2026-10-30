@@ -20,13 +20,13 @@
         "decorations": false,
         "alwaysOnTop": true,
         "skipTaskbar": true,
-        "resizable": false,
+        "resizable": true,
         "visible": true,
         "shadow": false
       }
     ],
     "security": {
-      "csp": null
+      "csp": "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' blob: data:; connect-src 'self' http://localhost:* http://127.0.0.1:* ws://localhost:* ws://127.0.0.1:* https://api.openai.com https://api.groq.com https://openrouter.ai https://api.tavily.com https://en.wikipedia.org https://news.google.com https://nominatim.openstreetmap.org https://wttr.in https://*.bing.com; worker-src 'self' blob:; object-src 'none'; frame-src 'none';"
     }
   },
   "bundle": {

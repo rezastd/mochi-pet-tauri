@@ -35,10 +35,81 @@
   import AvatarPicker from './AvatarPicker.svelte';
   import { focusStore } from '../lib/focus';
   import { gamificationStore, COSMETICS_CATALOG } from '../lib/gamification';
+  import { memoryStore, type MemoryCategory } from '../lib/memory';
+  import { clipboardStore, analyzeClipboardWithAI, readSystemClipboard } from '../lib/clipboard';
+  import {
+    soundFxStore,
+    playPokeSound,
+    playPetSound,
+    playFeedSound,
+    playLevelUpSound,
+    playFocusStartSound,
+    playWaterSound,
+    playKnockSound,
+  } from '../lib/soundFx';
+  import { soundscapeStore, type SoundscapePreset } from '../lib/soundscape';
+  import { activeAppStore } from '../lib/osContext';
 
-  export let activeTab: 'notes' | 'tasks' | 'focus' | 'wardrobe' | 'wellness' | 'ideate' | 'web' | 'mood' | 'settings' = 'notes';
+  export let activeTab: 'notes' | 'tasks' | 'focus' | 'wardrobe' | 'wellness' | 'ideate' | 'web' | 'mood' | 'memory' | 'settings' = 'notes';
+  export let isFullscreenHeight = false;
 
   let focusTaskInput = '';
+
+  // Episodic Memory state
+  let memorySearchQuery = '';
+  let selectedMemoryCategory: MemoryCategory | 'all' = 'all';
+  let newMemoryContent = '';
+  let newMemoryCategory: MemoryCategory = 'fact';
+
+  $: filteredMemories = $memoryStore.filter((m) => {
+    const matchCat = selectedMemoryCategory === 'all' || m.category === selectedMemoryCategory;
+    const matchQ =
+      !memorySearchQuery.trim() ||
+      m.content.toLowerCase().includes(memorySearchQuery.toLowerCase()) ||
+      m.tags.some((t) => t.toLowerCase().includes(memorySearchQuery.toLowerCase()));
+    return matchCat && matchQ;
+  });
+
+  function handleAddMemory() {
+    if (!newMemoryContent.trim()) return;
+    memoryStore.addMemory(newMemoryContent.trim(), newMemoryCategory, ['manual'], 4, 'manual');
+    newMemoryContent = '';
+    playLevelUpSound();
+  }
+
+  function handleDeleteMemory(id: string) {
+    memoryStore.removeMemory(id);
+  }
+
+  function setMemoryCategory(cat: string) {
+    selectedMemoryCategory = cat as any;
+  }
+
+  function handleClearMemories() {
+    if (confirm('Clear all long-term memories? This cannot be undone.')) {
+      memoryStore.clearAll();
+    }
+  }
+
+  // Clipboard Copilot state
+  let isClipboardAnalyzing = false;
+  let clipboardAiResult = '';
+  let clipboardActionTitle = '';
+
+  async function handleClipboardAction(mode: 'explain' | 'fix' | 'summarize') {
+    isClipboardAnalyzing = true;
+    clipboardAiResult = 'Analyzing clipboard with AI... ⏳';
+    try {
+      const res = await analyzeClipboardWithAI(mode);
+      clipboardAiResult = res.text;
+      clipboardActionTitle = res.actionDescription;
+      speakText(res.text.substring(0, 150));
+    } catch (err: any) {
+      clipboardAiResult = `Error: ${err?.message || String(err)}`;
+    } finally {
+      isClipboardAnalyzing = false;
+    }
+  }
 
   function formatMinutes(seconds: number): string {
     return String(Math.floor(seconds / 60)).padStart(2, '0');
@@ -446,6 +517,14 @@
         🌅 Mood
       </button>
       <button
+        class="tab-btn"
+        class:active={activeTab === 'memory'}
+        on:click={() => (activeTab = 'memory')}
+        title="Long-Term Episodic Memory"
+      >
+        🧠 Memory
+      </button>
+      <button
         class="tab-btn icon-only"
         class:active={activeTab === 'settings'}
         on:click={() => (activeTab = 'settings')}
@@ -646,6 +725,60 @@
             </div>
           </div>
         </div>
+
+        <!-- Focus Ambient Soundscape Card -->
+        <div class="soundscape-card">
+          <div class="soundscape-header">
+            <span class="soundscape-title">🎧 Ambient Focus Soundscape</span>
+            <button
+              type="button"
+              class="soundscape-toggle-btn"
+              class:playing={$soundscapeStore.isPlaying}
+              on:click={() => soundscapeStore.togglePlay()}
+            >
+              {$soundscapeStore.isPlaying ? '⏸ Pause Ambient' : '▶ Play Ambient'}
+            </button>
+          </div>
+          <div class="soundscape-presets">
+            <button
+              type="button"
+              class="soundscape-preset-btn"
+              class:active={$soundscapeStore.preset === 'rain'}
+              on:click={() => soundscapeStore.setPreset('rain')}
+            >
+              🌧️ Rain
+            </button>
+            <button
+              type="button"
+              class="soundscape-preset-btn"
+              class:active={$soundscapeStore.preset === 'ocean'}
+              on:click={() => soundscapeStore.setPreset('ocean')}
+            >
+              🌊 Waves
+            </button>
+            <button
+              type="button"
+              class="soundscape-preset-btn"
+              class:active={$soundscapeStore.preset === 'lofi_pad'}
+              on:click={() => soundscapeStore.setPreset('lofi_pad')}
+            >
+              ☕ Lo-Fi Pad
+            </button>
+          </div>
+          <div class="soundscape-volume-row">
+            <span class="volume-label">Volume:</span>
+            <input
+              type="range"
+              min="0"
+              max="1"
+              step="0.05"
+              value={$soundscapeStore.volume}
+              on:input={(e) => soundscapeStore.setVolume(parseFloat(e.currentTarget.value))}
+              class="volume-slider"
+            />
+            <span class="volume-pct">{Math.round($soundscapeStore.volume * 100)}%</span>
+          </div>
+        </div>
       </div>
 
     <!-- TAB: WARDROBE & GAMIFICATION -->
@@ -798,7 +931,7 @@
             class="clean-input"
             on:keydown={(e) => e.key === 'Enter' && handleGenerateIdea()}
           />
-          <button class="btn-sm" on:click={handleGenerateIdea}>Spark ✨</button>
+          <button class="btn-sm" on:click={() => handleGenerateIdea()}>Spark ✨</button>
         </div>
 
         {#if brainstormResult}
@@ -807,7 +940,7 @@
             <p class="spark-text">{brainstormResult}</p>
             <div class="spark-actions">
               <button class="btn-sm primary" on:click={saveBrainstormAsIdea}>Save to Ideas 💡</button>
-              <button class="btn-sm" on:click={handleGenerateIdea}>Another Spark 🔄</button>
+              <button class="btn-sm" on:click={() => handleGenerateIdea()}>Another Spark 🔄</button>
             </div>
           </div>
         {:else}
@@ -905,7 +1038,7 @@
               <pre>{webFetchResult.content.slice(0, 800)}{webFetchResult.content.length > 800 ? '...' : ''}</pre>
             </div>
             <div class="card-actions" style="margin-top: 6px;">
-              <button class="btn-sm primary" on:click={() => handleSummarizeResult(webFetchResult.url)}>
+              <button class="btn-sm primary" on:click={() => webFetchResult && handleSummarizeResult(webFetchResult.url)}>
                 💬 Re-summarize with {$profileStore.petName}
               </button>
               <a href={webFetchResult.url} target="_blank" rel="noreferrer" class="link-btn" style="font-size: 11px;">
@@ -1015,12 +1148,139 @@
         </div>
       </div>
 
+    <!-- TAB: EPISODIC MEMORY -->
+    {:else if activeTab === 'memory'}
+      <div class="tab-pane memory-pane">
+        <div class="memory-header-card">
+          <div style="display: flex; justify-content: space-between; align-items: center;">
+            <div>
+              <div class="tab-badge">🧠 Long-Term Memory</div>
+              <h4 style="margin: 4px 0; font-size: 15px; color: #2d1820;">Things {editPetName || $profileStore.petName} Remembers</h4>
+              <p style="margin: 0; font-size: 11px; color: #777;">
+                Facts, preferences & projects remembered across conversations and desktop sessions.
+              </p>
+            </div>
+            <button
+              type="button"
+              class="btn-clear-memories"
+              on:click={handleClearMemories}
+              title="Clear all stored memories"
+            >
+              🧹 Clear All
+            </button>
+          </div>
+
+          <!-- Add new memory input -->
+          <div class="add-memory-box" style="margin-top: 12px;">
+            <div style="display: flex; gap: 6px;">
+              <select bind:value={newMemoryCategory} class="memory-cat-select">
+                <option value="fact">Fact</option>
+                <option value="preference">Preference</option>
+                <option value="project">Project</option>
+                <option value="habit">Habit</option>
+                <option value="achievement">Achievement</option>
+              </select>
+              <input
+                type="text"
+                bind:value={newMemoryContent}
+                placeholder="Teach a fact (e.g. 'I like green tea over coffee')"
+                class="clean-input memory-input"
+                on:keydown={(e) => e.key === 'Enter' && handleAddMemory()}
+              />
+              <button type="button" class="btn-add-memory" on:click={handleAddMemory}>
+                + Add
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Filter bar -->
+        <div class="memory-filter-row">
+          <input
+            type="text"
+            bind:value={memorySearchQuery}
+            placeholder="🔍 Search memories..."
+            class="clean-input memory-search"
+          />
+          <div class="memory-category-pills">
+            {#each ['all', 'preference', 'project', 'fact', 'habit', 'achievement'] as cat}
+              <button
+                type="button"
+                class="memory-cat-pill"
+                class:active={selectedMemoryCategory === cat}
+                on:click={() => setMemoryCategory(cat)}
+              >
+                {cat === 'all' ? 'All' : cat}
+              </button>
+            {/each}
+          </div>
+        </div>
+
+        <!-- Memories List -->
+        <div class="memories-list">
+          {#if filteredMemories.length === 0}
+            <div class="empty-state">
+              <span class="empty-icon">💭</span>
+              <p>No matching memories found.</p>
+              <span class="empty-sub">Say "Remember that..." or type a memory above!</span>
+            </div>
+          {:else}
+            {#each filteredMemories as mem (mem.id)}
+              <div class="memory-item-card">
+                <div class="memory-card-header">
+                  <span class="memory-tag-badge {mem.category}">{mem.category}</span>
+                  <div class="memory-card-actions">
+                    <span class="memory-recalled-text" title="Times injected in dialogue">
+                      ⚡ Recalled {mem.recallCount}x
+                    </span>
+                    <button
+                      type="button"
+                      class="delete-btn"
+                      on:click={() => handleDeleteMemory(mem.id)}
+                      title="Forget this memory"
+                    >
+                      ✕
+                    </button>
+                  </div>
+                </div>
+                <p class="memory-content-text">{mem.content}</p>
+                {#if mem.tags && mem.tags.length > 0}
+                  <div class="memory-tags-row">
+                    {#each mem.tags as tag}
+                      <span class="memory-inline-tag">#{tag}</span>
+                    {/each}
+                  </div>
+                {/if}
+              </div>
+            {/each}
+          {/if}
+        </div>
+      </div>
+
     <!-- TAB: SETTINGS -->
     {:else if activeTab === 'settings'}
       <div class="tab-pane settings-pane">
         <div class="setting-group">
           <span class="setting-label">Companion Character</span>
           <AvatarPicker />
+        </div>
+
+        <div class="setting-group">
+          <span class="setting-label">Display & Screen Height</span>
+          <div class="display-mode-card">
+            <div>
+              <div class="display-mode-title">Full Screen Height</div>
+              <div class="display-mode-desc">Expands window to screen height (Cmd+F / Ctrl+F)</div>
+            </div>
+            <button
+              type="button"
+              class="btn-sm"
+              class:primary={isFullscreenHeight}
+              on:click={() => dispatch('toggleFullscreenHeight')}
+            >
+              {isFullscreenHeight ? '🗗 Standard' : '⛶ Full Height'}
+            </button>
+          </div>
         </div>
 
         <div class="setting-group">
@@ -1344,6 +1604,107 @@
         <div class="setting-toggle-row">
           <label for="remindersToggle" class="setting-label">Enable Reminders</label>
           <input id="remindersToggle" type="checkbox" bind:checked={remindersToggle} />
+        </div>
+
+        <!-- Sound FX Settings -->
+        <div class="setting-group lm-status-card">
+          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
+            <span class="setting-label" style="margin: 0; font-weight: 700;">🔊 Sound FX & Foley</span>
+            <span class="status-badge" class:online={$soundFxStore.enabled} class:offline={!$soundFxStore.enabled}>
+              {$soundFxStore.enabled ? '🟢 Audio Active' : '⚪ Muted'}
+            </span>
+          </div>
+
+          <div class="setting-toggle-row" style="margin-bottom: 8px;">
+            <label for="sfxToggle" class="sub-label" style="margin: 0;">Play Cute Interaction Sounds</label>
+            <input id="sfxToggle" type="checkbox" checked={$soundFxStore.enabled} on:change={() => soundFxStore.toggleEnabled()} />
+          </div>
+
+          {#if $soundFxStore.enabled}
+            <div class="sub-field" style="margin-bottom: 8px;">
+              <div style="display: flex; justify-content: space-between; align-items: center;">
+                <label for="sfxVolumeSlider" class="sub-label">SFX Volume</label>
+                <span style="font-size: 11px; font-weight: 700; color: #ff7aa8;">{Math.round($soundFxStore.volume * 100)}%</span>
+              </div>
+              <input
+                id="sfxVolumeSlider"
+                type="range"
+                min="0"
+                max="1"
+                step="0.05"
+                value={$soundFxStore.volume}
+                on:input={(e) => soundFxStore.setVolume(parseFloat(e.currentTarget.value))}
+                style="width: 100%; accent-color: #ff7aa8;"
+              />
+            </div>
+
+            <div style="display: flex; gap: 4px; flex-wrap: wrap; margin-top: 6px;">
+              <button type="button" class="btn-sm" on:click={playPokeSound}>👉 Poke</button>
+              <button type="button" class="btn-sm" on:click={playPetSound}>❤️ Pet</button>
+              <button type="button" class="btn-sm" on:click={playFeedSound}>🍙 Snack</button>
+              <button type="button" class="btn-sm" on:click={playLevelUpSound}>🎺 Fanfare</button>
+              <button type="button" class="btn-sm" on:click={playFocusStartSound}>🔔 Focus</button>
+              <button type="button" class="btn-sm" on:click={playWaterSound}>💧 Water</button>
+              <button type="button" class="btn-sm" on:click={playKnockSound}>🚪 Knock</button>
+            </div>
+          {/if}
+        </div>
+
+        <!-- Ambient Desktop & OS Context -->
+        <div class="setting-group lm-status-card">
+          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
+            <span class="setting-label" style="margin: 0; font-weight: 700;">🖥️ Active Desktop Context</span>
+            <span class="status-badge online">
+              {$activeAppStore.category.toUpperCase()}
+            </span>
+          </div>
+          <p style="font-size: 12px; margin: 4px 0; color: #333;">
+            Frontmost App: <strong>{$activeAppStore.appName}</strong>
+          </p>
+          {#if $activeAppStore.windowTitle}
+            <p style="font-size: 11px; margin: 2px 0 6px; color: #666; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">
+              Window: "{$activeAppStore.windowTitle}"
+            </p>
+          {/if}
+          <div style="font-size: 10.5px; color: #888;">
+            Mochi senses your active app to provide contextual assistance and gently alert you when distracted during focus sprints.
+          </div>
+        </div>
+
+        <!-- Clipboard Copilot -->
+        <div class="setting-group lm-status-card">
+          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
+            <span class="setting-label" style="margin: 0; font-weight: 700;">📋 Clipboard Copilot</span>
+            <button type="button" class="btn-sm" on:click={() => clipboardStore.refresh()} title="Refresh clipboard">
+              🔄 Read
+            </button>
+          </div>
+          {#if $clipboardStore.text}
+            <div style="background: rgba(0,0,0,0.04); border-radius: 8px; padding: 6px 8px; margin-bottom: 8px; font-family: monospace; font-size: 11px; max-height: 55px; overflow-y: auto;">
+              {$clipboardStore.snippet}
+            </div>
+            <div style="display: flex; gap: 6px; flex-wrap: wrap;">
+              <button type="button" class="btn-sm" on:click={() => handleClipboardAction('explain')}>
+                💡 Explain Code
+              </button>
+              <button type="button" class="btn-sm" on:click={() => handleClipboardAction('fix')}>
+                🛠️ Fix Error
+              </button>
+              <button type="button" class="btn-sm" on:click={() => handleClipboardAction('summarize')}>
+                📝 Summarize
+              </button>
+            </div>
+            {#if clipboardAiResult}
+              <div style="margin-top: 8px; padding: 8px; background: #fff5f8; border: 1px solid #ffd1e0; border-radius: 8px; font-size: 11.5px; color: #2d1820;">
+                <div style="font-weight: 700; margin-bottom: 4px; color: #ff548e;">✨ {clipboardActionTitle}</div>
+                <div style="white-space: pre-wrap;">{clipboardAiResult}</div>
+              </div>
+            {/if}
+          {:else}
+            <p style="font-size: 11.5px; color: #777; margin: 4px 0;">
+              Copy code, text, or an error message, then click Read to inspect with AI!
+            </p>
+          {/if}
         </div>
 
         <div class="settings-actions">
@@ -1947,6 +2308,29 @@
     display: flex;
     flex-direction: column;
     gap: 2px;
+  }
+
+  .display-mode-card {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+    justify-content: space-between;
+    background: rgba(0, 0, 0, 0.03);
+    padding: 8px 12px;
+    border-radius: 10px;
+    border: 1px solid rgba(0, 0, 0, 0.05);
+  }
+
+  .display-mode-title {
+    font-weight: 600;
+    font-size: 11.5px;
+    color: #333;
+  }
+
+  .display-mode-desc {
+    font-size: 10px;
+    color: #777;
+    margin-top: 1px;
   }
 
   .setting-label {
@@ -2774,5 +3158,284 @@
   .briefing-pill-btn:hover {
     background: #ffedd5;
     transform: translateY(-1px);
+  }
+
+  /* Soundscape Card */
+  .soundscape-card {
+    background: #ffffff;
+    border-radius: 16px;
+    padding: 12px 14px;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.04);
+    border: 1px solid rgba(0, 0, 0, 0.05);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin-top: 10px;
+  }
+
+  .soundscape-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+
+  .soundscape-title {
+    font-size: 12px;
+    font-weight: 700;
+    color: #1e293b;
+  }
+
+  .soundscape-toggle-btn {
+    background: #f1f5f9;
+    border: 1px solid #cbd5e1;
+    border-radius: 999px;
+    padding: 3px 10px;
+    font-size: 11px;
+    font-weight: 700;
+    color: #475569;
+    cursor: pointer;
+    transition: all 0.15s ease;
+  }
+
+  .soundscape-toggle-btn.playing {
+    background: linear-gradient(135deg, #10b981, #059669);
+    border-color: #059669;
+    color: #ffffff;
+  }
+
+  .soundscape-presets {
+    display: flex;
+    gap: 6px;
+  }
+
+  .soundscape-preset-btn {
+    flex: 1;
+    background: #f8fafc;
+    border: 1px solid #e2e8f0;
+    border-radius: 10px;
+    padding: 5px 6px;
+    font-size: 10.5px;
+    font-weight: 600;
+    color: #64748b;
+    cursor: pointer;
+    transition: all 0.15s ease;
+    text-align: center;
+  }
+
+  .soundscape-preset-btn.active {
+    background: #eff6ff;
+    border-color: #93c5fd;
+    color: #1d4ed8;
+    font-weight: 700;
+  }
+
+  .soundscape-volume-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 11px;
+    color: #64748b;
+  }
+
+  .volume-slider {
+    flex: 1;
+    accent-color: #3b82f6;
+  }
+
+  .volume-pct {
+    font-weight: 700;
+    min-width: 28px;
+    text-align: right;
+  }
+
+  /* Episodic Memory Pane */
+  .memory-pane {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .memory-header-card {
+    background: #ffffff;
+    border-radius: 16px;
+    padding: 12px 14px;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.04);
+    border: 1px solid rgba(0, 0, 0, 0.05);
+  }
+
+  .btn-clear-memories {
+    background: #fff1f2;
+    color: #e11d48;
+    border: 1px solid #fecdd3;
+    border-radius: 8px;
+    font-size: 10.5px;
+    font-weight: 700;
+    padding: 3px 8px;
+    cursor: pointer;
+    transition: all 0.15s ease;
+  }
+
+  .btn-clear-memories:hover {
+    background: #ffe4e6;
+  }
+
+  .memory-cat-select {
+    padding: 6px 8px;
+    border-radius: 10px;
+    border: 1px solid #e2e8f0;
+    font-size: 11px;
+    font-weight: 600;
+    background: #f8fafc;
+    color: #334155;
+  }
+
+  .memory-input {
+    flex: 1;
+    font-size: 11.5px;
+    padding: 6px 10px;
+    border-radius: 10px;
+    border: 1px solid #e2e8f0;
+  }
+
+  .btn-add-memory {
+    background: linear-gradient(135deg, #ff7aa8, #ec4899);
+    color: white;
+    border: none;
+    padding: 6px 12px;
+    border-radius: 10px;
+    font-size: 11px;
+    font-weight: 700;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: transform 0.15s ease;
+  }
+
+  .btn-add-memory:hover {
+    transform: scale(1.02);
+  }
+
+  .memory-filter-row {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .memory-search {
+    font-size: 11px;
+    padding: 6px 10px;
+    border-radius: 10px;
+    border: 1px solid #e2e8f0;
+  }
+
+  .memory-category-pills {
+    display: flex;
+    gap: 4px;
+    overflow-x: auto;
+    padding-bottom: 2px;
+  }
+
+  .memory-cat-pill {
+    background: #f1f5f9;
+    border: 1px solid #e2e8f0;
+    border-radius: 999px;
+    padding: 3px 8px;
+    font-size: 10px;
+    font-weight: 600;
+    color: #64748b;
+    cursor: pointer;
+    white-space: nowrap;
+    text-transform: capitalize;
+  }
+
+  .memory-cat-pill.active {
+    background: #ff7aa8;
+    border-color: #ff7aa8;
+    color: white;
+  }
+
+  .memories-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .memory-item-card {
+    background: #ffffff;
+    border-radius: 14px;
+    padding: 10px 12px;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.04);
+    border: 1px solid rgba(0, 0, 0, 0.05);
+  }
+
+  .memory-card-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 4px;
+  }
+
+  .memory-tag-badge {
+    font-size: 9px;
+    font-weight: 800;
+    text-transform: uppercase;
+    letter-spacing: 0.4px;
+    padding: 1px 6px;
+    border-radius: 6px;
+  }
+
+  .memory-tag-badge.fact {
+    background: #e0f2fe;
+    color: #0369a1;
+  }
+  .memory-tag-badge.preference {
+    background: #fdf2f8;
+    color: #db2777;
+  }
+  .memory-tag-badge.project {
+    background: #fef3c7;
+    color: #b45309;
+  }
+  .memory-tag-badge.habit {
+    background: #dcfce7;
+    color: #15803d;
+  }
+  .memory-tag-badge.achievement {
+    background: #ede9fe;
+    color: #6d28d9;
+  }
+
+  .memory-card-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .memory-recalled-text {
+    font-size: 9.5px;
+    color: #94a3b8;
+    font-weight: 600;
+  }
+
+  .memory-content-text {
+    font-size: 12px;
+    line-height: 1.4;
+    color: #1e293b;
+    margin: 4px 0;
+  }
+
+  .memory-tags-row {
+    display: flex;
+    gap: 4px;
+    flex-wrap: wrap;
+    margin-top: 4px;
+  }
+
+  .memory-inline-tag {
+    font-size: 9.5px;
+    color: #ff7aa8;
+    background: rgba(255, 122, 168, 0.08);
+    padding: 1px 5px;
+    border-radius: 4px;
+    font-weight: 600;
   }
 </style>

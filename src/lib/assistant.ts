@@ -6,6 +6,18 @@ import { speakText } from './audio';
 import { moodTrackerStore, MOOD_CONFIG, type UserMoodRating } from './moodTracker';
 import { focusStore } from './focus';
 import { gamificationStore } from './gamification';
+import { memoryStore, extractMemoryHeuristic } from './memory';
+import { clipboardStore, readSystemClipboard, analyzeClipboardWithAI } from './clipboard';
+import {
+  playPokeSound,
+  playPetSound,
+  playFeedSound,
+  playLevelUpSound,
+  playFocusStartSound,
+  playWaterSound,
+  playKnockSound,
+} from './soundFx';
+import { activeAppStore } from './osContext';
 
 export interface AssistantNote {
   id: string;
@@ -312,6 +324,7 @@ export function executeAssistantAction(action: string, data?: any): AssistantAct
     case 'complete_task': {
       const query = typeof data === 'string' ? data : data?.text || '';
       const ok = tasksStore.completeTaskByText(query);
+      if (ok) playLevelUpSound();
       return {
         action,
         success: ok,
@@ -336,6 +349,7 @@ export function executeAssistantAction(action: string, data?: any): AssistantAct
 
     case 'log_water': {
       const count = wellnessStore.logWater(data?.amount || 1);
+      playWaterSound();
       return {
         action,
         success: true,
@@ -392,6 +406,7 @@ export function executeAssistantAction(action: string, data?: any): AssistantAct
 
     case 'feed_pet': {
       mood.feed();
+      playFeedSound();
       return {
         action,
         success: true,
@@ -401,6 +416,7 @@ export function executeAssistantAction(action: string, data?: any): AssistantAct
 
     case 'pet_companion': {
       mood.pet();
+      playPetSound(profile.avatar);
       return {
         action,
         success: true,
@@ -441,11 +457,38 @@ export function executeAssistantAction(action: string, data?: any): AssistantAct
       const gesture = typeof data === 'string' ? data : data?.gesture || 'twirl';
       mood.setHappy();
       mood.addAffection(8);
+      if (gesture === 'knock') {
+        playKnockSound();
+      } else if (gesture === 'cheer') {
+        playLevelUpSound();
+      }
       return {
         action,
         success: true,
         message: `✨`,
         data: { gesture },
+      };
+    }
+
+    case 'save_memory': {
+      const fact = typeof data === 'string' ? data : data?.content || '';
+      if (fact) {
+        memoryStore.addMemory(fact, 'fact', ['user_note'], 4, 'user_stated');
+      }
+      return {
+        action,
+        success: true,
+        message: `I've etched that into my memory, ${profile.userName}! 🧠✨`,
+        data: { content: fact },
+      };
+    }
+
+    case 'clear_memories': {
+      memoryStore.clearAll();
+      return {
+        action,
+        success: true,
+        message: `All episodic memories cleared! A fresh clean slate! 🧹`,
       };
     }
 
@@ -622,22 +665,41 @@ export function processAssistantIntent(
   }
 
   // 0c. Screen Vision intent:
-  // "see what's on my screen", "look at my screen", "look at this error", "what's on my screen", "can you see my screen", "screenshot", "capture screen", "lihat layar"
+  // "see what's on my screen", "can you see the screen", "look at my screen", "look at this error", "what's on my screen", "can you see my screen", "screenshot", "capture screen", "lihat layar"
   const isScreenVisionQuery =
-    /\b(?:see|look|check|inspect|read|view|tell\s+me|explain)\b.*?\b(?:screen|display|desktop|error|bug|code|layar)\b/i.test(text) ||
-    /\b(?:what(?:'s|\s+is)\s+on\s+(?:my\s+)?(?:screen|display|desktop|layar))\b/i.test(text) ||
-    /\b(?:can\s+you\s+(?:see|look|view)\s+(?:what(?:'s|\s+is)\s+on\s+)?(?:my\s+)?(?:screen|display|desktop|layar))\b/i.test(text) ||
+    /\b(?:see|look|check|inspect|read|view|tell\s+me|explain|analyze|describe)\b.*?\b(?:screen|display|desktop|error|bug|code|layar)\b/i.test(text) ||
+    /\b(?:what(?:'s|\s+is)\s+on\s+(?:my\s+|the\s+|this\s+)?(?:screen|display|desktop|layar))\b/i.test(text) ||
+    /\b(?:can\s+you\s+(?:see|look|view|read|inspect)\s+(?:what(?:'s|\s+is)\s+on\s+)?(?:my\s+|the\s+|this\s+)?(?:screen|display|desktop|layar))\b/i.test(text) ||
+    /\b(?:can\s+you\s+(?:see|look\s+at)\s+(?:this|my\s+screen|the\s+screen|what\s+i(?:'m|\s+am)\s+doing))\b/i.test(text) ||
     lower.includes('look at my screen') ||
+    lower.includes('look at the screen') ||
     lower.includes('see my screen') ||
+    lower.includes('see the screen') ||
     lower.includes('see what is on my screen') ||
     lower.includes("see what's on my screen") ||
+    lower.includes('see what is on the screen') ||
+    lower.includes("see what's on the screen") ||
     lower.includes('check my screen') ||
+    lower.includes('check the screen') ||
     lower.includes('capture screen') ||
     lower.includes('take a screenshot') ||
     lower.includes("what's on my screen") ||
     lower.includes('what is on my screen') ||
+    lower.includes("what's on the screen") ||
+    lower.includes('what is on the screen') ||
+    lower.includes('what do you see') ||
+    lower.includes('can you see my screen') ||
+    lower.includes('can you see the screen') ||
+    lower.includes('can you see this') ||
     lower.includes('lihat layar') ||
     lower.includes('cek layar') ||
+    lower.includes('lihat layarku') ||
+    lower.includes('bisa lihat layar') ||
+    lower.includes('bisa lihat screen') ||
+    lower.includes('describe my screen') ||
+    lower.includes('describe the screen') ||
+    lower.includes('analyze my screen') ||
+    lower.includes('analyze the screen') ||
     lower === 'screenshot' ||
     lower === 'capture';
 
@@ -961,6 +1023,120 @@ export function processAssistantIntent(
       replyText: `Hiii over there, ${profile.userName}!`,
       moodState: 'happy',
       actionResult: res,
+    };
+  }
+
+  if (
+    lower === 'knock' ||
+    lower.includes('knock on the screen') ||
+    lower.includes('knock on screen') ||
+    lower.includes('tap screen') ||
+    lower.includes('ketuk')
+  ) {
+    const res = executeAssistantAction('vrm_gesture', { gesture: 'knock' });
+    return {
+      handled: true,
+      replyText: `*Knock knock!* Hey ${profile.userName}, I'm right here! ✨`,
+      moodState: 'excited',
+      actionResult: res,
+    };
+  }
+
+  if (
+    lower === 'cheer' ||
+    lower.includes('celebrate') ||
+    lower.includes('victory') ||
+    lower.includes('we did it') ||
+    lower.includes('hore')
+  ) {
+    const res = executeAssistantAction('vrm_gesture', { gesture: 'cheer' });
+    return {
+      handled: true,
+      replyText: `Yay! We did it, ${profile.userName}! Keep up the amazing work! 🎉`,
+      moodState: 'excited',
+      actionResult: res,
+    };
+  }
+
+  if (
+    lower.includes('shy') ||
+    lower.includes('blush') ||
+    lower.includes('malu')
+  ) {
+    const res = executeAssistantAction('vrm_gesture', { gesture: 'shy' });
+    return {
+      handled: true,
+      replyText: `Ehehe... you're making me blush, ${profile.userName}! 💕`,
+      moodState: 'happy',
+      actionResult: res,
+    };
+  }
+
+  if (
+    lower === 'sleep' ||
+    lower.includes('take a nap') ||
+    lower.includes('go to sleep') ||
+    lower.includes('time to sleep') ||
+    lower.includes('tidur')
+  ) {
+    const res = executeAssistantAction('vrm_gesture', { gesture: 'sleep' });
+    return {
+      handled: true,
+      replyText: `Goodnight, ${profile.userName}... sweet dreams! 💤`,
+      moodState: 'sleepy',
+      actionResult: res,
+    };
+  }
+
+  // 6e. Episodic Memory intents:
+  const rememberMatch = text.match(/^(?:please\s+)?remember\s+(?:that\s+)?(.+)/i);
+  if (rememberMatch && rememberMatch[1]) {
+    const fact = rememberMatch[1].trim();
+    if (fact.length > 2) {
+      const res = executeAssistantAction('save_memory', { content: fact });
+      return {
+        handled: true,
+        replyText: `Got it, ${profile.userName}! I will remember that! 🧠✨`,
+        moodState: 'happy',
+        actionResult: res,
+      };
+    }
+  }
+
+  if (
+    lower.includes('what do you remember about me') ||
+    lower.includes('what do you know about me') ||
+    lower.includes('tell me what you remember') ||
+    lower.includes('list memories')
+  ) {
+    const mems = memoryStore.getRelevantMemories('', 4);
+    const summary =
+      mems.length > 0
+        ? `Here are things I remember about you: ${mems.map((m) => m.content).join('; ')}`
+        : `I'm still learning about you! Tell me what you're working on or what you love! 🌸`;
+    return {
+      handled: true,
+      replyText: summary,
+      moodState: 'happy',
+    };
+  }
+
+  // 6f. Clipboard Copilot intents:
+  if (
+    lower.includes('what is on my clipboard') ||
+    lower.includes("what's on my clipboard") ||
+    lower.includes('read my clipboard') ||
+    lower.includes('read clipboard') ||
+    lower.includes('baca clipboard')
+  ) {
+    return {
+      handled: true,
+      replyText: `Checking your clipboard now, ${profile.userName}! 📋`,
+      actionResult: {
+        action: 'read_clipboard',
+        success: true,
+        message: 'Reading clipboard',
+      },
     };
   }
 

@@ -41,7 +41,7 @@ except ImportError:
     HAS_EDGE_TTS = False
 
 parser = argparse.ArgumentParser(description="Mochi Pet LFM3 Assistant Server")
-parser.add_argument("--host", type=str, default="0.0.0.0", help="Host address to bind")
+parser.add_argument("--host", type=str, default="127.0.0.1", help="Host address to bind (default: 127.0.0.1)")
 parser.add_argument("--port", type=int, default=8765, help="Port to listen on (default: 8765)")
 parser.add_argument("--model", type=str, default="lfm3-audio-2b", help="Model name in LM Studio or HF")
 parser.add_argument("--lm-studio-url", type=str, default="http://localhost:1234/v1", help="LM Studio API base URL")
@@ -51,9 +51,18 @@ args = parser.parse_args()
 
 app = FastAPI(title="Mochi Pet LFM3 Assistant Server")
 
+ALLOWED_ORIGINS = [
+    "http://localhost:1420",
+    "http://127.0.0.1:1420",
+    "http://localhost:8765",
+    "http://127.0.0.1:8765",
+    "tauri://localhost",
+]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=ALLOWED_ORIGINS,
+    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -286,6 +295,8 @@ def extract_actions_and_clean(content: str, user_name: str, pet_name: str) -> Tu
                 clean_text = f"Searching the web for you, {target_user}! 🌐"
             elif act == "web_fetch":
                 clean_text = f"Reading that page for you, {target_user}! 🌐"
+            elif act == "capture_screen":
+                clean_text = f"Looking at your screen right now, {target_user}! 📸"
             else:
                 clean_text = f"{pet_name} is right here with you, {target_user}! 🍡"
         else:
@@ -334,6 +345,7 @@ def query_lm_studio_sync(
         f"   - Log mood / wrap up work: [ACTION: log_mood {{\"mood\": \"great|calm|tired|stressed|overwhelmed\", \"note\": \"...\"}}]\n"
         f"   - Search internet/web: [ACTION: web_search {{\"query\": \"...\"}}]\n"
         f"   - Fetch / read a webpage: [ACTION: web_fetch {{\"url\": \"...\"}}]\n"
+        f"   - Inspect / look at screen, desktop, code or errors: [ACTION: capture_screen {{\"autoAnalyze\": true, \"prompt\": \"...\"}}]\n"
         f"4. SEARCH VS TASKS: When {target_user} asks to find information, places, restaurants, news, facts, or questions needing web knowledge (e.g. 'find me fancy restaurant in bogor'), you MUST search the internet: [ACTION: web_search {{\"query\": \"<search query>\"}}]. NEVER output [ADD_TASK ...] for questions, searches, or place/restaurant requests!\n"
     )
 
@@ -359,7 +371,9 @@ def query_lm_studio_sync(
         "User-Agent": "MochiPet/1.0",
     }
     if api_key and api_key.strip():
-        headers["Authorization"] = f"Bearer {api_key.strip()}"
+        # Sanitize against CRLF injection
+        safe_key = "".join(c for c in api_key.strip() if ord(c) >= 32 and ord(c) != 127)
+        headers["Authorization"] = f"Bearer {safe_key}"
 
     req = urllib.request.Request(
         f"{target_url}/chat/completions",
@@ -367,7 +381,7 @@ def query_lm_studio_sync(
         headers=headers,
     )
 
-    with urllib.request.urlopen(req, timeout=15.0) as resp:
+    with urllib.request.urlopen(req, timeout=30.0) as resp:
         res_data = json.loads(resp.read().decode("utf-8"))
         raw_text = res_data["choices"][0]["message"]["content"]
         clean_text, action, mood = extract_actions_and_clean(raw_text, target_user, pet_name)
@@ -861,6 +875,24 @@ def search_wikipedia_py(query: str, max_results: int = 5) -> List[Dict[str, str]
 
 def fetch_web_page_py(url: str, max_chars: int = 3500) -> Dict[str, Any]:
     try:
+        parsed = urllib.parse.urlparse(url)
+        if parsed.scheme.lower() not in ("http", "https"):
+            return {
+                "url": url,
+                "title": url,
+                "content": "Only http and https protocols are permitted",
+                "length": 0,
+                "status": 400,
+            }
+        host = (parsed.hostname or "").lower()
+        if not host or host in ("localhost", "127.0.0.1", "::1") or host.startswith("127."):
+            return {
+                "url": url,
+                "title": url,
+                "content": "Requests to local host addresses are not allowed",
+                "length": 0,
+                "status": 400,
+            }
         req = urllib.request.Request(
             url,
             headers={

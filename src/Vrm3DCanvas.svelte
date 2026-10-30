@@ -33,6 +33,7 @@
   export let energy = 90;
   export let name = 'Mina';
   export let compact = false;
+  export let fullHeight = false;
   /** Incremented by the parent when Pet / Feed dock buttons are pressed. */
   export let petSignal = 0;
   export let feedSignal = 0;
@@ -422,10 +423,37 @@
     updateCamera();
     loop();
 
+    currentLoadedUrl = modelUrl;
+    loadModel(modelUrl);
+  }
+
+  let currentLoadedUrl = '';
+  $: if (scene && modelUrl && modelUrl !== currentLoadedUrl) {
+    currentLoadedUrl = modelUrl;
+    loadModel(modelUrl);
+  }
+
+  async function loadModel(targetUrl: string) {
+    if (!scene) return;
+    ready = false;
+    loadProgress = 0;
+    loadError = '';
+
+    if (vrm) {
+      try {
+        scene.remove(vrm.scene);
+        VRMUtils.deepDispose(vrm.scene);
+      } catch (e) {
+        console.warn('[Vrm3D] Dispose warning:', e);
+      }
+      vrm = null;
+      animator = null;
+    }
+
     const loader = new GLTFLoader();
     loader.register((parser) => new VRMLoaderPlugin(parser));
     try {
-      const gltf = await loader.loadAsync(modelUrl, (ev) => {
+      const gltf = await loader.loadAsync(targetUrl, (ev) => {
         if (ev.total) loadProgress = Math.round((ev.loaded / ev.total) * 100);
       });
       const loaded = gltf.userData.vrm as VRM | undefined;
@@ -506,9 +534,11 @@
   });
 </script>
 
-<div class="vrm-container" class:compact>
+<div class="vrm-container" class:compact class:full-height={fullHeight}>
   <div
     class="vrm-stage"
+    title="{name} • Hunger: {hunger}% • Energy: {energy}%"
+    aria-label="{name} • Hunger: {hunger}% • Energy: {energy}%"
     class:listening={isListening}
     class:speaking={isSpeaking}
     bind:this={host}
@@ -624,6 +654,18 @@
   .vrm-container.compact .vrm-stage {
     width: 250px;
     height: 385px;
+  }
+
+  .vrm-container.full-height .vrm-stage {
+    width: 440px;
+    height: calc(100vh - 130px);
+    max-height: 94vh;
+  }
+
+  .vrm-container.full-height.compact .vrm-stage {
+    width: 440px;
+    height: 96vh;
+    max-height: 98vh;
   }
 
   canvas {

@@ -24,6 +24,7 @@
   export let energy = 90;
   export let name = 'Mochi';
   export let compact = false;
+  export let fullHeight = false;
   export let petSignal = 0;
   export let feedSignal = 0;
 
@@ -288,10 +289,13 @@
 <div
   class="anime-container"
   class:compact
+  class:full-height={fullHeight}
   style="--light-x: {lightPercentX}%; --light-y: {lightPercentY}%; --shadow-dx: {shadowOffsetX}px; --shadow-dy: {shadowOffsetY}px; --tilt-x: {tiltX}deg; --tilt-y: {tiltY}deg;"
 >
   <div
     class="anime-avatar"
+    title="{name} • Hunger: {hunger}% • Energy: {energy}%"
+    aria-label="{name} • Hunger: {hunger}% • Energy: {energy}%"
     class:listening={isListening}
     class:speaking={isSpeaking}
     class:excited={mood === 'excited'}
@@ -436,6 +440,18 @@
   .anime-container.compact .anime-avatar {
     width: 200px;
     height: 345px;
+  }
+
+  .anime-container.full-height .anime-avatar {
+    width: 290px;
+    height: calc(100vh - 130px);
+    max-height: 820px;
+  }
+
+  .anime-container.full-height.compact .anime-avatar {
+    width: 320px;
+    height: calc(100vh - 50px);
+    max-height: 920px;
   }
 
   .anime-avatar:active {

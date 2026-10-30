@@ -1,4 +1,6 @@
 import { profileStore } from './profile';
+import { memoryStore, formatMemoriesForPrompt, extractMemoryHeuristic } from './memory';
+import { activeAppStore } from './osContext';
 
 const MOCHI_SERVER_HTTP = 'http://localhost:8765';
 
@@ -266,9 +268,23 @@ export async function queryLMStudioBackend(
   // 2. Try Tauri Rust backend (curl POST, supporting both local and 3rd-party auth)
   try {
     const { invoke } = await import('@tauri-apps/api/core');
+
+    // Extract and learn memories in background
+    try {
+      extractMemoryHeuristic(prompt);
+    } catch {}
+
+    const relevantMems = memoryStore.getRelevantMemories(prompt, 3);
+    const memPromptBlock = formatMemoriesForPrompt(relevantMems);
+    const activeApp = activeAppStore.getCurrentApp();
+    const appPromptBlock =
+      activeApp && activeApp.appName !== 'Desktop'
+        ? `\n[User's Active Window: ${activeApp.appName} - "${activeApp.windowTitle || 'Active'}"]\n`
+        : '';
+
     const sysPrompt =
       systemOverride ||
-      `Your name is ${petName}. You are a sweet, cute desktop companion for ${targetUser}. CRITICAL: Your name is ${petName}, and the human's name is ${targetUser}. When ${targetUser} says 'Hey ${petName}', greet them back as 'Hi ${targetUser}!' — NEVER call the human ${petName}! Reply in 1 short, cheerful sentence. When ${targetUser} asks to find places, restaurants, news, facts, or questions needing web knowledge, output: [ACTION: web_search {"query": "<search query>"}]. When ${targetUser} asks you to look at, inspect, or see what is on their screen, desktop, or check an error or code, output: [ACTION: capture_screen {"autoAnalyze": true, "prompt": "${prompt}"}].`;
+      `Your name is ${petName}. You are a sweet, cute desktop companion for ${targetUser}. CRITICAL: Your name is ${petName}, and the human's name is ${targetUser}. When ${targetUser} says 'Hey ${petName}', greet them back as 'Hi ${targetUser}!' — NEVER call the human ${petName}! Reply in 1 short, cheerful sentence. When ${targetUser} asks to find places, restaurants, news, facts, or questions needing web knowledge, output: [ACTION: web_search {"query": "<search query>"}]. When ${targetUser} asks you to look at, inspect, or see what is on their screen, desktop, or check an error or code, output: [ACTION: capture_screen {"autoAnalyze": true, "prompt": "${prompt}"}].\n${memPromptBlock}${appPromptBlock}`;
 
     const payload = {
       model: cfg.model,
@@ -330,8 +346,17 @@ export async function queryVisionBackend(
     const { invoke } = await import('@tauri-apps/api/core');
     const sysPrompt = `Your name is ${petName}. You are a sweet, intelligent desktop companion for ${targetUser}. You are inspecting an image or screenshot sent by ${targetUser}. Analyze what you see clearly, highlight any bugs, errors, text, or key details, and give sweet, constructive advice. Keep your response concise (2 to 3 sentences max) so it can be spoken out loud.`;
 
+    const trimmedPrompt = (prompt || '').trim();
+    const effectivePrompt =
+      !trimmedPrompt ||
+      /^(?:can\s+you\s+(?:see|look\s+at)\s+(?:my\s+|the\s+)?screen\??|look\s+at\s+(?:my\s+|the\s+)?screen\??|what(?:'s|\s+is)\s+on\s+(?:my\s+|the\s+)?screen\??|what\s+do\s+you\s+see\??|can\s+you\s+see\s+this\??)$/i.test(
+        trimmedPrompt
+      )
+        ? 'Describe what you see on my screen, including any active apps, windows, websites, text, code, or key details.'
+        : trimmedPrompt;
+
     const userContent = [
-      { type: 'text', text: prompt || 'What do you see on my screen? Explain any errors or details.' },
+      { type: 'text', text: effectivePrompt },
       { type: 'image_url', image_url: { url: imageBase64 } },
     ];
 
@@ -341,7 +366,7 @@ export async function queryVisionBackend(
         { role: 'system', content: sysPrompt },
         { role: 'user', content: userContent },
       ],
-      max_tokens: 220,
+      max_tokens: 280,
       temperature: 0.5,
     };
 
@@ -351,6 +376,10 @@ export async function queryVisionBackend(
       apiKey: currentCfg.apiKey || null,
     });
     const data = JSON.parse(raw);
+    if (data.error) {
+      console.warn('[Vision API Error]:', data.error);
+      return null;
+    }
     const content = data.choices?.[0]?.message?.content?.trim() || '';
     if (content) {
       const cleaned = fixSelfAddressing(

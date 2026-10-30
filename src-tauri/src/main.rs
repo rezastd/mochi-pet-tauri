@@ -13,32 +13,80 @@ struct IdleEvent {
     seconds: u64,
 }
 
+static IS_FULLSCREEN_HEIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct FullscreenHeightStatus {
+    pub is_fullscreen_height: bool,
+    pub width: f64,
+    pub height: f64,
+    pub screen_height: f64,
+}
+
+fn apply_window_bounds(win: &tauri::WebviewWindow, is_fullscreen_height: bool) -> Result<FullscreenHeightStatus, String> {
+    let monitor = win
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| win.primary_monitor().ok().flatten())
+        .ok_or_else(|| "No monitor found".to_string())?;
+
+    let scale = monitor.scale_factor();
+    let mon_size = monitor.size();
+    let mon_pos = monitor.position();
+
+    let _ = win.set_resizable(true);
+
+    let (width_logical, height_logical, x, y) = if is_fullscreen_height {
+        let w_log = 460.0;
+        let h_log = mon_size.height as f64 / scale;
+        let w_phys = w_log * scale;
+        let pad_x = 12.0 * scale;
+        let x_pos = (mon_pos.x as f64 + mon_size.width as f64 - w_phys - pad_x).max(mon_pos.x as f64) as i32;
+        let y_pos = mon_pos.y;
+        (w_log, h_log, x_pos, y_pos)
+    } else {
+        let w_log = 360.0;
+        let h_log = 520.0;
+        let w_phys = w_log * scale;
+        let h_phys = h_log * scale;
+        let pad_x = 40.0 * scale;
+        let pad_y = 60.0 * scale;
+        let x_pos = (mon_pos.x as f64 + mon_size.width as f64 - w_phys - pad_x).max(mon_pos.x as f64) as i32;
+        let y_pos = (mon_pos.y as f64 + mon_size.height as f64 - h_phys - pad_y).max(mon_pos.y as f64) as i32;
+        (w_log, h_log, x_pos, y_pos)
+    };
+
+    let phys_w = (width_logical * scale).round() as u32;
+    let phys_h = (height_logical * scale).round() as u32;
+
+    win.set_size(tauri::Size::Physical(tauri::PhysicalSize {
+        width: phys_w,
+        height: phys_h,
+    })).map_err(|e| e.to_string())?;
+
+    win.set_position(tauri::Position::Physical(tauri::PhysicalPosition {
+        x,
+        y,
+    })).map_err(|e| e.to_string())?;
+
+    IS_FULLSCREEN_HEIGHT.store(is_fullscreen_height, std::sync::atomic::Ordering::SeqCst);
+
+    Ok(FullscreenHeightStatus {
+        is_fullscreen_height,
+        width: width_logical,
+        height: height_logical,
+        screen_height: mon_size.height as f64 / scale,
+    })
+}
+
 fn show_pet_window_internal(app: &tauri::AppHandle) {
     if let Some(win) = app.get_webview_window("pet") {
         let _ = win.show();
         let _ = win.set_focus();
 
-        let monitor = win
-            .current_monitor()
-            .ok()
-            .flatten()
-            .or_else(|| win.primary_monitor().ok().flatten());
-
-        if let Some(monitor) = monitor {
-            let size = monitor.size();
-            let scale = monitor.scale_factor();
-            let win_w = 360.0 * scale;
-            let win_h = 520.0 * scale;
-            let pad_x = 40.0 * scale;
-            let pad_y = 60.0 * scale;
-            let pos = tauri::PhysicalPosition {
-                x: (size.width as f64 - win_w - pad_x).max(0.0) as i32,
-                y: (size.height as f64 - win_h - pad_y).max(0.0) as i32,
-            };
-            let _ = win.set_position(pos);
-        } else {
-            let _ = win.center();
-        }
+        let is_full = IS_FULLSCREEN_HEIGHT.load(std::sync::atomic::Ordering::SeqCst);
+        let _ = apply_window_bounds(&win, is_full);
     }
 }
 
@@ -52,6 +100,26 @@ async fn hide_pet_window(app: tauri::AppHandle) {
     if let Some(win) = app.get_webview_window("pet") {
         let _ = win.hide();
     }
+}
+
+#[tauri::command]
+async fn set_fullscreen_height(app: tauri::AppHandle, enable: bool) -> Result<FullscreenHeightStatus, String> {
+    if let Some(win) = app.get_webview_window("pet") {
+        apply_window_bounds(&win, enable)
+    } else {
+        Err("Pet window not found".to_string())
+    }
+}
+
+#[tauri::command]
+async fn toggle_fullscreen_height(app: tauri::AppHandle) -> Result<FullscreenHeightStatus, String> {
+    let current = IS_FULLSCREEN_HEIGHT.load(std::sync::atomic::Ordering::SeqCst);
+    set_fullscreen_height(app, !current).await
+}
+
+#[tauri::command]
+fn get_fullscreen_height_status() -> bool {
+    IS_FULLSCREEN_HEIGHT.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 #[derive(Clone, serde::Serialize)]
@@ -80,6 +148,30 @@ fn get_cursor_relative(window: tauri::WebviewWindow) -> Result<CursorRelative, S
     })
 }
 
+static ACTIVE_SPEECH_CHILDREN: Mutex<Vec<std::process::Child>> = Mutex::new(Vec::new());
+
+fn stop_tracked_speech() {
+    if let Ok(mut lock) = ACTIVE_SPEECH_CHILDREN.lock() {
+        for child in lock.iter_mut() {
+            let _ = child.kill();
+        }
+        lock.clear();
+    }
+}
+
+fn register_speech_child(child: std::process::Child) {
+    if let Ok(mut lock) = ACTIVE_SPEECH_CHILDREN.lock() {
+        lock.retain_mut(|c| c.try_wait().map(|status| status.is_none()).unwrap_or(false));
+        lock.push(child);
+    }
+}
+
+fn get_app_temp_dir() -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join("mochi_pet");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
 #[tauri::command]
 fn speak_macos_native(text: String, voice: Option<String>, _rate: Option<u32>) -> Result<(), String> {
     #[cfg(target_os = "macos")]
@@ -93,16 +185,16 @@ fn speak_macos_native(text: String, voice: Option<String>, _rate: Option<u32>) -
             _ => ("en-US-AnaNeural", "+8%", "+10Hz", "Samantha"),
         };
 
-        let _ = std::process::Command::new("killall").arg("afplay").output();
-        let _ = std::process::Command::new("killall").arg("say").output();
+        stop_tracked_speech();
 
-        // Simple hash for caching MP3
+        // Simple hash for caching MP3 in secure app temp directory
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         edge_voice.hash(&mut hasher);
         text.hash(&mut hasher);
         let hash = hasher.finish();
-        let mp3_path = format!("/tmp/mochi_tts_{:x}.mp3", hash);
+        let mp3_path = get_app_temp_dir().join(format!("tts_{:x}.mp3", hash));
+        let mp3_str = mp3_path.to_string_lossy().to_string();
 
         let text_clone = text.clone();
         let edge_v = edge_voice.to_string();
@@ -125,7 +217,7 @@ fn speak_macos_native(text: String, voice: Option<String>, _rate: Option<u32>) -
                     .arg("--text")
                     .arg(&text_clone)
                     .arg("--write-media")
-                    .arg(&mp3_path)
+                    .arg(&mp3_str)
                     .status();
 
                 if let Ok(st) = status {
@@ -136,15 +228,18 @@ fn speak_macos_native(text: String, voice: Option<String>, _rate: Option<u32>) -
             }
 
             if synth_ok {
-                let _ = std::process::Command::new("afplay").arg(&mp3_path).status();
-            } else {
-                let _ = std::process::Command::new("say")
-                    .arg("-v")
-                    .arg(&fb_v)
-                    .arg("-r")
-                    .arg("195")
-                    .arg(&text_clone)
-                    .status();
+                if let Ok(child) = std::process::Command::new("afplay").arg(&mp3_str).spawn() {
+                    register_speech_child(child);
+                }
+            } else if let Ok(child) = std::process::Command::new("say")
+                .arg("-v")
+                .arg(&fb_v)
+                .arg("-r")
+                .arg("195")
+                .arg(&text_clone)
+                .spawn()
+            {
+                register_speech_child(child);
             }
         });
     }
@@ -155,8 +250,7 @@ fn speak_macos_native(text: String, voice: Option<String>, _rate: Option<u32>) -
 fn stop_macos_native() -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        let _ = std::process::Command::new("killall").arg("afplay").output();
-        let _ = std::process::Command::new("killall").arg("say").output();
+        stop_tracked_speech();
     }
     Ok(())
 }
@@ -174,22 +268,36 @@ fn get_macos_voices() -> Result<Vec<String>, String> {
 
 #[tauri::command]
 async fn lm_studio_models(base_url: Option<String>) -> Result<String, String> {
-    let url = format!("{}/models", base_url.unwrap_or_else(|| "http://localhost:1234/v1".to_string()));
-    let output = std::process::Command::new("curl")
-        .arg("-s")
-        .arg("--max-time")
-        .arg("4")
-        .arg(&url)
-        .output()
-        .map_err(|e| e.to_string())?;
-    if !output.status.success() {
-        return Err("Could not connect to LM Studio".to_string());
+    let raw_base = base_url.unwrap_or_else(|| "http://localhost:1234/v1".to_string());
+    let parsed = url::Url::parse(&raw_base).map_err(|e| format!("Invalid base URL: {}", e))?;
+    let scheme = parsed.scheme().to_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return Err("Only http and https URLs are permitted".to_string());
     }
-    let body = String::from_utf8_lossy(&output.stdout).to_string();
-    if body.trim().is_empty() {
-        return Err("Empty response from LM Studio".to_string());
-    }
-    Ok(body)
+    let url = format!("{}/models", raw_base.trim_end_matches('/'));
+
+    tokio::task::spawn_blocking(move || {
+        let output = std::process::Command::new("curl")
+            .arg("-s")
+            .arg("--proto")
+            .arg("=http,https")
+            .arg("--max-time")
+            .arg("4")
+            .arg("--")
+            .arg(&url)
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !output.status.success() {
+            return Err("Could not connect to model server".to_string());
+        }
+        let body = String::from_utf8_lossy(&output.stdout).to_string();
+        if body.trim().is_empty() {
+            return Err("Empty response from model server".to_string());
+        }
+        Ok(body)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -198,35 +306,71 @@ async fn lm_studio_chat(
     base_url: Option<String>,
     api_key: Option<String>,
 ) -> Result<String, String> {
-    let url = format!("{}/chat/completions", base_url.unwrap_or_else(|| "http://localhost:1234/v1".to_string()));
-    let mut cmd = std::process::Command::new("curl");
-    cmd.arg("-s")
-        .arg("--max-time")
-        .arg("20")
-        .arg("-X")
-        .arg("POST")
-        .arg(&url)
-        .arg("-H")
-        .arg("Content-Type: application/json");
+    let raw_base = base_url.unwrap_or_else(|| "http://localhost:1234/v1".to_string());
+    let parsed = url::Url::parse(&raw_base).map_err(|e| format!("Invalid base URL: {}", e))?;
+    let scheme = parsed.scheme().to_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return Err("Only http and https URLs are permitted".to_string());
+    }
+    let url = format!("{}/chat/completions", raw_base.trim_end_matches('/'));
 
-    if let Some(key) = api_key {
-        let trimmed = key.trim();
-        if !trimmed.is_empty() {
-            cmd.arg("-H").arg(format!("Authorization: Bearer {}", trimmed));
+    let clean_key = api_key.map(|k| k.chars().filter(|c| !c.is_control()).collect::<String>());
+
+    tokio::task::spawn_blocking(move || {
+        use std::io::Write;
+        use std::process::Stdio;
+
+        let mut cmd = std::process::Command::new("curl");
+        cmd.arg("-s")
+            .arg("--proto")
+            .arg("=http,https")
+            .arg("--max-time")
+            .arg("90")
+            .arg("-X")
+            .arg("POST")
+            .arg("-H")
+            .arg("Content-Type: application/json");
+
+        if let Some(key) = clean_key {
+            let trimmed = key.trim();
+            if !trimmed.is_empty() {
+                cmd.arg("-H").arg(format!("Authorization: Bearer {}", trimmed));
+            }
         }
-    }
 
-    cmd.arg("-d").arg(&payload_json);
+        // Pipe payload via stdin to prevent ARG_MAX (os error 7: Argument list too long)
+        // when payload contains large base64 multimodal vision attachments.
+        cmd.arg("--data-binary").arg("@-");
+        cmd.arg("--").arg(&url);
+        cmd.stdin(Stdio::piped());
+        cmd.stdout(Stdio::piped());
+        cmd.stderr(Stdio::piped());
 
-    let output = cmd.output().map_err(|e| e.to_string())?;
-    if !output.status.success() {
-        return Err("Failed to query model chat completions".to_string());
-    }
-    let body = String::from_utf8_lossy(&output.stdout).to_string();
-    if body.trim().is_empty() {
-        return Err("Empty response from model API".to_string());
-    }
-    Ok(body)
+        let mut child = cmd.spawn().map_err(|e| format!("Failed to spawn curl: {}", e))?;
+
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(payload_json.as_bytes())
+                .map_err(|e| format!("Failed to write payload to curl stdin: {}", e))?;
+        }
+
+        let output = child.wait_with_output().map_err(|e| e.to_string())?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(format!(
+                "Model API query failed (exit code {:?}): {}",
+                output.status.code(),
+                stderr
+            ));
+        }
+        let body = String::from_utf8_lossy(&output.stdout).to_string();
+        if body.trim().is_empty() {
+            return Err("Empty response from model API".to_string());
+        }
+        Ok(body)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 // ---------------------------------------------------------------------------
@@ -380,12 +524,15 @@ fn search_bing_html(query: &str, max_results: usize) -> Result<Vec<SearchResultI
     let output = std::process::Command::new("curl")
         .arg("-s")
         .arg("-L")
+        .arg("--proto")
+        .arg("=http,https")
         .arg("--max-time")
         .arg("10")
         .arg("-A")
         .arg("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
         .arg("-H")
         .arg("Accept-Language: en-US,en;q=0.9")
+        .arg("--")
         .arg(&url)
         .output()
         .map_err(|e| e.to_string())?;
@@ -469,10 +616,13 @@ fn search_google_news(query: &str, max_results: usize) -> Vec<SearchResultItem> 
             let output = std::process::Command::new("curl")
                 .arg("-s")
                 .arg("-L")
+                .arg("--proto")
+                .arg("=http,https")
                 .arg("--max-time")
                 .arg("5")
                 .arg("-A")
                 .arg("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36")
+                .arg("--")
                 .arg(&url)
                 .output();
 
@@ -554,10 +704,13 @@ fn search_osm_places(query: &str, max_results: usize) -> Vec<SearchResultItem> {
     let output = std::process::Command::new("curl")
         .arg("-s")
         .arg("-L")
+        .arg("--proto")
+        .arg("=http,https")
         .arg("--max-time")
         .arg("5")
         .arg("-A")
         .arg("MochiDesktopCompanion/1.0")
+        .arg("--")
         .arg(&url)
         .output();
 
@@ -604,10 +757,13 @@ fn search_wikipedia_fulltext(query: &str, max_results: usize) -> Vec<SearchResul
     let output = std::process::Command::new("curl")
         .arg("-s")
         .arg("-L")
+        .arg("--proto")
+        .arg("=http,https")
         .arg("--max-time")
         .arg("6")
         .arg("-A")
         .arg("MochiDesktopCompanion/1.0")
+        .arg("--")
         .arg(&url)
         .output();
 
@@ -659,8 +815,11 @@ fn check_weather(city: &str) -> Option<SearchResultItem> {
     let output = std::process::Command::new("curl")
         .arg("-s")
         .arg("-L")
+        .arg("--proto")
+        .arg("=http,https")
         .arg("--max-time")
         .arg("5")
+        .arg("--")
         .arg(&url)
         .output()
         .ok()?;
@@ -686,10 +845,13 @@ fn search_wikipedia(query: &str, max_results: usize) -> Vec<SearchResultItem> {
     let output = std::process::Command::new("curl")
         .arg("-s")
         .arg("-L")
+        .arg("--proto")
+        .arg("=http,https")
         .arg("--max-time")
         .arg("6")
         .arg("-A")
         .arg("MochiDesktopCompanion/1.0")
+        .arg("--")
         .arg(&url)
         .output();
 
@@ -723,6 +885,7 @@ fn search_wikipedia(query: &str, max_results: usize) -> Vec<SearchResultItem> {
 }
 
 fn search_tavily(api_key: &str, query: &str, max_results: usize) -> Result<Vec<SearchResultItem>, String> {
+    let clean_key: String = api_key.chars().filter(|c| !c.is_control()).collect();
     let payload = serde_json::json!({
         "query": query,
         "max_results": max_results,
@@ -735,13 +898,16 @@ fn search_tavily(api_key: &str, query: &str, max_results: usize) -> Result<Vec<S
         .arg("-s")
         .arg("-X")
         .arg("POST")
-        .arg("https://api.tavily.com/search")
+        .arg("--proto")
+        .arg("=http,https")
         .arg("-H")
         .arg("Content-Type: application/json")
         .arg("-H")
-        .arg(format!("Authorization: Bearer {}", api_key.trim()))
+        .arg(format!("Authorization: Bearer {}", clean_key.trim()))
         .arg("-d")
         .arg(&payload_str)
+        .arg("--")
+        .arg("https://api.tavily.com/search")
         .output()
         .map_err(|e| e.to_string())?;
 
@@ -765,8 +931,7 @@ fn search_tavily(api_key: &str, query: &str, max_results: usize) -> Result<Vec<S
     Ok(results)
 }
 
-#[tauri::command]
-async fn web_search(
+fn perform_web_search_sync(
     query: String,
     max_results: Option<usize>,
     engine: Option<String>,
@@ -930,39 +1095,78 @@ async fn web_search(
 }
 
 #[tauri::command]
+async fn web_search(
+    query: String,
+    max_results: Option<usize>,
+    engine: Option<String>,
+    api_key: Option<String>,
+) -> Result<SearchResponse, String> {
+    tokio::task::spawn_blocking(move || {
+        perform_web_search_sync(query, max_results, engine, api_key)
+    })
+    .await
+    .map_err(|e| format!("Execution error: {}", e))?
+}
+
+#[tauri::command]
 async fn web_fetch(
     url: String,
     max_chars: Option<usize>,
 ) -> Result<WebFetchResult, String> {
     let limit = max_chars.unwrap_or(3500);
-    let output = std::process::Command::new("curl")
-        .arg("-s")
-        .arg("-L")
-        .arg("--max-time")
-        .arg("15")
-        .arg("-A")
-        .arg("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
-        .arg(&url)
-        .output()
-        .map_err(|e| format!("Failed to fetch URL: {}", e))?;
 
-    let status = if output.status.success() { 200 } else { 500 };
-    let body = String::from_utf8_lossy(&output.stdout).to_string();
-    if body.trim().is_empty() {
-        return Err("Web page returned empty response".to_string());
+    let parsed = url::Url::parse(&url).map_err(|e| format!("Invalid URL: {}", e))?;
+    let scheme = parsed.scheme().to_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return Err("Only http and https protocols are permitted".to_string());
     }
 
-    let (title, content) = html_to_clean_text(&body, limit);
-    let clean_title = if title.is_empty() { url.clone() } else { title };
-    let len = content.chars().count();
+    if let Some(host) = parsed.host_str() {
+        let h_lower = host.to_lowercase();
+        if h_lower == "localhost" || h_lower == "127.0.0.1" || h_lower == "::1" || h_lower.starts_with("127.") {
+            return Err("Requests to local host addresses are not allowed in web fetch".to_string());
+        }
+    } else {
+        return Err("URL must specify a valid host".to_string());
+    }
 
-    Ok(WebFetchResult {
-        url,
-        title: clean_title,
-        content,
-        length: len,
-        status,
+    let url_str = parsed.to_string();
+
+    tokio::task::spawn_blocking(move || {
+        let output = std::process::Command::new("curl")
+            .arg("-s")
+            .arg("-L")
+            .arg("--proto")
+            .arg("=http,https")
+            .arg("--max-time")
+            .arg("15")
+            .arg("-A")
+            .arg("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+            .arg("--")
+            .arg(&url_str)
+            .output()
+            .map_err(|e| format!("Failed to fetch URL: {}", e))?;
+
+        let status = if output.status.success() { 200 } else { 500 };
+        let body = String::from_utf8_lossy(&output.stdout).to_string();
+        if body.trim().is_empty() {
+            return Err("Web page returned empty response".to_string());
+        }
+
+        let (title, content) = html_to_clean_text(&body, limit);
+        let clean_title = if title.is_empty() { url_str.clone() } else { title };
+        let len = content.chars().count();
+
+        Ok(WebFetchResult {
+            url: url_str,
+            title: clean_title,
+            content,
+            length: len,
+            status,
+        })
     })
+    .await
+    .map_err(|e| format!("Execution error: {}", e))?
 }
 
 #[tauri::command]
@@ -1008,52 +1212,231 @@ async fn start_idle_watcher(app: tauri::AppHandle, threshold_seconds: u64) {
 async fn capture_screen(interactive: Option<bool>) -> Result<String, String> {
     #[cfg(target_os = "macos")]
     {
-        use std::process::Command;
-        use base64::Engine;
-        use std::time::{SystemTime, UNIX_EPOCH};
+        tokio::task::spawn_blocking(move || {
+            use std::process::Command;
+            use base64::Engine;
+            use std::time::{SystemTime, UNIX_EPOCH};
 
-        let ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis();
-        let tmp_path = format!("/tmp/mochi_cap_{}.jpg", ts);
+            let ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis();
+            let tmp_path = get_app_temp_dir().join(format!("cap_{}_{}.jpg", std::process::id(), ts));
+            let tmp_str = tmp_path.to_string_lossy().to_string();
 
-        let mut cmd = Command::new("screencapture");
-        cmd.arg("-x").arg("-t").arg("jpg");
+            let mut cmd = Command::new("screencapture");
+            cmd.arg("-x").arg("-t").arg("jpg");
 
-        if interactive.unwrap_or(false) {
-            // Interactive mouse selection mode (crosshair)
-            cmd.arg("-i");
-        } else {
-            // Main display screenshot
-            cmd.arg("-m");
-        }
-        cmd.arg(&tmp_path);
+            if interactive.unwrap_or(false) {
+                // Interactive mouse selection mode (crosshair)
+                cmd.arg("-i");
+            } else {
+                // Main display screenshot
+                cmd.arg("-m");
+            }
+            cmd.arg(&tmp_str);
 
-        let output = cmd.output().map_err(|e| format!("Failed to run screencapture: {}", e))?;
-        if !output.status.success() {
-            let err_msg = String::from_utf8_lossy(&output.stderr);
-            return Err(format!("Screenshot capture failed: {}", err_msg));
-        }
+            let output = cmd.output().map_err(|e| format!("Failed to run screencapture: {}", e))?;
+            if !output.status.success() {
+                let err_msg = String::from_utf8_lossy(&output.stderr);
+                return Err(format!("Screenshot capture failed: {}", err_msg));
+            }
 
-        if !std::path::Path::new(&tmp_path).exists() {
-            return Err("Screenshot was cancelled".to_string());
-        }
+            if !tmp_path.exists() {
+                return Err("Screenshot was cancelled".to_string());
+            }
 
-        let bytes = std::fs::read(&tmp_path).map_err(|e| format!("Failed to read capture: {}", e))?;
-        let _ = std::fs::remove_file(&tmp_path);
+            // Downsample and compress with macOS native `sips`.
+            // Clamps max dimension to 1280px with 80% JPEG quality.
+            // This drastically reduces multimodal token count (~80% reduction) and ensures
+            // local models like Qwen2.5-Omni / Qwen2-VL process the image fast without OOM or timeouts.
+            let _ = Command::new("sips")
+                .arg("-s")
+                .arg("formatOptions")
+                .arg("80")
+                .arg("-Z")
+                .arg("1280")
+                .arg(&tmp_str)
+                .output();
 
-        if bytes.is_empty() {
-            return Err("Captured screenshot is empty".to_string());
-        }
+            let bytes = std::fs::read(&tmp_path).map_err(|e| format!("Failed to read capture: {}", e))?;
+            let _ = std::fs::remove_file(&tmp_path);
 
-        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-        Ok(format!("data:image/jpeg;base64,{}", b64))
+            if bytes.is_empty() {
+                return Err("Captured screenshot is empty".to_string());
+            }
+
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+            Ok(format!("data:image/jpeg;base64,{}", b64))
+        })
+        .await
+        .map_err(|e| format!("Execution error: {}", e))?
     }
     #[cfg(not(target_os = "macos"))]
     {
         Err("Screen capture is currently supported on macOS".to_string())
     }
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize, Debug, Default)]
+pub struct ActiveAppInfo {
+    pub app_name: String,
+    pub window_title: String,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize, Debug, Default)]
+pub struct ClipboardContent {
+    pub text: String,
+    pub length: usize,
+}
+
+#[tauri::command]
+async fn get_active_app() -> Result<ActiveAppInfo, String> {
+    tokio::task::spawn_blocking(|| {
+        #[cfg(target_os = "macos")]
+        {
+            let script = r#"
+            tell application "System Events"
+                set p to first application process whose frontmost is true
+                set pName to name of p
+                set wTitle to ""
+                try
+                    set wTitle to title of front window of p
+                end try
+                return pName & ":::" & wTitle
+            end tell
+            "#;
+            let output = std::process::Command::new("osascript")
+                .arg("-e")
+                .arg(script)
+                .output();
+
+            if let Ok(out) = output {
+                if out.status.success() {
+                    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    let parts: Vec<&str> = text.split(":::").collect();
+                    let app_name = parts.get(0).unwrap_or(&"").trim().to_string();
+                    let window_title = parts.get(1).unwrap_or(&"").trim().to_string();
+                    return Ok(ActiveAppInfo {
+                        app_name,
+                        window_title,
+                    });
+                }
+            }
+            Ok(ActiveAppInfo {
+                app_name: "Desktop".to_string(),
+                window_title: String::new(),
+            })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Ok(ActiveAppInfo {
+                app_name: "Desktop".to_string(),
+                window_title: String::new(),
+            })
+        }
+    })
+    .await
+    .map_err(|e| format!("Failed to get active app: {}", e))?
+}
+
+#[tauri::command]
+async fn read_clipboard() -> Result<ClipboardContent, String> {
+    tokio::task::spawn_blocking(|| {
+        #[cfg(target_os = "macos")]
+        {
+            let output = std::process::Command::new("pbpaste").output();
+            if let Ok(out) = output {
+                if out.status.success() {
+                    let text = String::from_utf8_lossy(&out.stdout).to_string();
+                    let length = text.chars().count();
+                    return Ok(ClipboardContent { text, length });
+                }
+            }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let output = std::process::Command::new("powershell")
+                .args(["-NoProfile", "-Command", "Get-Clipboard"])
+                .output();
+            if let Ok(out) = output {
+                if out.status.success() {
+                    let text = String::from_utf8_lossy(&out.stdout).to_string();
+                    let length = text.chars().count();
+                    return Ok(ClipboardContent { text, length });
+                }
+            }
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            let output = std::process::Command::new("xclip")
+                .args(["-selection", "clipboard", "-o"])
+                .output();
+            if let Ok(out) = output {
+                if out.status.success() {
+                    let text = String::from_utf8_lossy(&out.stdout).to_string();
+                    let length = text.chars().count();
+                    return Ok(ClipboardContent { text, length });
+                }
+            }
+        }
+        Ok(ClipboardContent {
+            text: String::new(),
+            length: 0,
+        })
+    })
+    .await
+    .map_err(|e| format!("Clipboard read error: {}", e))?
+}
+
+#[tauri::command]
+async fn write_clipboard(text: String) -> Result<bool, String> {
+    tokio::task::spawn_blocking(move || {
+        #[cfg(target_os = "macos")]
+        {
+            use std::io::Write;
+            let mut child = std::process::Command::new("pbcopy")
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .map_err(|e| e.to_string())?;
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            let status = child.wait().map_err(|e| e.to_string())?;
+            return Ok(status.success());
+        }
+        #[cfg(target_os = "windows")]
+        {
+            use std::io::Write;
+            let mut child = std::process::Command::new("clip")
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .map_err(|e| e.to_string())?;
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            let status = child.wait().map_err(|e| e.to_string())?;
+            return Ok(status.success());
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            use std::io::Write;
+            let mut child = std::process::Command::new("xclip")
+                .args(["-selection", "clipboard"])
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .map_err(|e| e.to_string())?;
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            let status = child.wait().map_err(|e| e.to_string())?;
+            return Ok(status.success());
+        }
+        #[allow(unreachable_code)]
+        Ok(true)
+    })
+    .await
+    .map_err(|e| format!("Clipboard write error: {}", e))?
 }
 
 fn main() {
@@ -1120,6 +1503,9 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             show_pet_window,
             hide_pet_window,
+            set_fullscreen_height,
+            toggle_fullscreen_height,
+            get_fullscreen_height_status,
             get_cursor_relative,
             start_idle_watcher,
             speak_macos_native,
@@ -1129,7 +1515,10 @@ fn main() {
             lm_studio_chat,
             web_search,
             web_fetch,
-            capture_screen
+            capture_screen,
+            get_active_app,
+            read_clipboard,
+            write_clipboard
         ])
         .run(tauri::generate_context!())
         .expect("error running tauri app");
@@ -1173,5 +1562,45 @@ mod tests {
         let val = res.unwrap();
         assert_eq!(val.title, "Example Domain");
         assert!(val.content.contains("Example Domain"));
+    }
+
+    #[tokio::test]
+    async fn test_web_fetch_security_rejects_file_protocol() {
+        let res = web_fetch("file:///etc/hosts".to_string(), Some(500)).await;
+        assert!(res.is_err());
+        assert!(res.unwrap_err().contains("Only http and https"));
+    }
+
+    #[tokio::test]
+    async fn test_web_fetch_security_rejects_loopback() {
+        let res = web_fetch("http://localhost:8080/secret".to_string(), Some(500)).await;
+        assert!(res.is_err());
+        assert!(res.unwrap_err().contains("local host"));
+    }
+
+    #[tokio::test]
+    async fn test_lm_studio_models_rejects_invalid_scheme() {
+        let res = lm_studio_models(Some("file:///etc/models".to_string())).await;
+        assert!(res.is_err());
+        assert!(res.unwrap_err().contains("Only http and https"));
+    }
+
+    #[tokio::test]
+    async fn test_get_active_app() {
+        let res = get_active_app().await;
+        assert!(res.is_ok());
+        let info = res.unwrap();
+        assert!(!info.app_name.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_clipboard_read_write() {
+        let test_payload = "mochi_test_clipboard_12345".to_string();
+        let write_res = write_clipboard(test_payload.clone()).await;
+        assert!(write_res.is_ok());
+        let read_res = read_clipboard().await;
+        assert!(read_res.is_ok());
+        let content = read_res.unwrap();
+        assert_eq!(content.text.trim(), test_payload);
     }
 }

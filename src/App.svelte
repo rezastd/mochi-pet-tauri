@@ -36,6 +36,20 @@
   } from './lib/webSearch';
   import { AutonomousCompanion } from './lib/autonomousCompanion';
   import { evaluateWakeWord } from './lib/wakeWord';
+  import { activeAppStore } from './lib/osContext';
+  import { soundscapeStore } from './lib/soundscape';
+  import {
+    soundFxStore,
+    playPokeSound,
+    playPetSound,
+    playFeedSound,
+    playLevelUpSound,
+    playFocusStartSound,
+    playWaterSound,
+    playKnockSound,
+  } from './lib/soundFx';
+  import { analyzeClipboardWithAI } from './lib/clipboard';
+  import { memoryStore } from './lib/memory';
 
   let ws: WebSocket | null = null;
   let isListening = false;
@@ -49,6 +63,28 @@
       localStorage.setItem('mochi_ui_hidden', hidden ? '1' : '0');
     } catch {}
   }
+
+  /** Fullscreen height mode: companion window spans the full height of the desktop screen. */
+  let isFullscreenHeight = typeof localStorage !== 'undefined' && localStorage.getItem('mochi_fullscreen_height') === '1';
+
+  async function toggleFullscreenHeight() {
+    isFullscreenHeight = !isFullscreenHeight;
+    try {
+      localStorage.setItem('mochi_fullscreen_height', isFullscreenHeight ? '1' : '0');
+    } catch {}
+    await invokeTauri('set_fullscreen_height', { enable: isFullscreenHeight });
+  }
+
+  function handleGlobalKeydown(e: KeyboardEvent) {
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'f' && !e.shiftKey) {
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
+        return;
+      }
+      e.preventDefault();
+      toggleFullscreenHeight();
+    }
+  }
   let statusText = '';
   let isConnected = false;
   let vadController: VADController | null = null;
@@ -60,7 +96,7 @@
   let showMorningBriefing = false;
   let morningBriefingData: MorningBriefingData | null = null;
   let isBriefingLoading = false;
-  let activeAssistantTab: 'notes' | 'tasks' | 'focus' | 'wardrobe' | 'wellness' | 'ideate' | 'web' | 'mood' | 'settings' = 'notes';
+  let activeAssistantTab: 'notes' | 'tasks' | 'focus' | 'wardrobe' | 'wellness' | 'ideate' | 'web' | 'mood' | 'memory' | 'settings' = 'notes';
   let pendingVisionImage: string | null = null;
   let isCapturingScreen = false;
   let isVisionAnalyzing = false;
@@ -230,6 +266,33 @@
     }
   }
 
+  function downscaleImageDataUrl(dataUrl: string, maxDim = 1280): Promise<string> {
+    return new Promise((resolve) => {
+      const img = new Image();
+      img.onload = () => {
+        const w = img.width;
+        const h = img.height;
+        if (w <= maxDim && h <= maxDim) {
+          resolve(dataUrl);
+          return;
+        }
+        const scale = Math.min(maxDim / w, maxDim / h);
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.round(w * scale);
+        canvas.height = Math.round(h * scale);
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve(dataUrl);
+          return;
+        }
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        resolve(canvas.toDataURL('image/jpeg', 0.85));
+      };
+      img.onerror = () => resolve(dataUrl);
+      img.src = dataUrl;
+    });
+  }
+
   function handleWindowPaste(e: ClipboardEvent) {
     const items = e.clipboardData?.items;
     if (!items) return;
@@ -238,16 +301,23 @@
         const file = items[i].getAsFile();
         if (file) {
           const reader = new FileReader();
-          reader.onload = (event) => {
-            pendingVisionImage = event.target?.result as string;
-            statusText = `Pasted screenshot from clipboard! What should I analyze? 📋✨`;
-            speakCompanion(statusText);
+          reader.onload = async (event) => {
+            const raw = event.target?.result as string;
+            if (raw) {
+              pendingVisionImage = await downscaleImageDataUrl(raw);
+              statusText = `Pasted screenshot from clipboard! What should I analyze? 📋✨`;
+              speakCompanion(statusText);
+            }
           };
           reader.readAsDataURL(file);
           break;
         }
       }
     }
+  }
+
+  function handleFocus() {
+    speechRecognizer?.ensureActive?.();
   }
 
   function handleTextChatSubmit() {
@@ -535,6 +605,11 @@
                 statusText = `Phew! Catching my breath, ${$profileStore.userName}! ✨`;
               } else if (msg.action === 'head_on_palm') {
                 handleHeadOnPalm();
+              } else if (msg.action === 'capture_screen') {
+                const inter = msg.data?.interactive ?? false;
+                const prompt = msg.data?.prompt;
+                const auto = msg.data?.autoAnalyze ?? false;
+                handleCaptureScreen(inter, auto ? prompt : undefined);
               } else if (msg.action === 'add_task') {
                 const taskText = typeof msg.data === 'string' ? msg.data : msg.data?.text || '';
                 // If model mistakenly formatted a search query as a task (e.g. "Find fancy restaurants in Bogor")
@@ -858,6 +933,9 @@
       } else if (localCheck.actionResult?.action === 'vrm_gesture') {
         const g = (localCheck.actionResult.data?.gesture || 'twirl') as Gesture;
         triggerVrmGesture(g);
+      } else if (localCheck.actionResult?.action === 'read_clipboard') {
+        handleClipboardIntent();
+        return;
       }
       if (localCheck.replyText) {
         statusText = fixSelfAddressing(
@@ -1060,10 +1138,43 @@
   function handlePet(zone: 'head' | 'body' = 'head', fromDock = false) {
     autonomousCompanion?.recordInteraction();
     const reaction = petReaction(get(mood.stats), $profileStore.petName, $profileStore.userName, zone);
-    executeAssistantAction('pet_companion');
+    if (zone === 'body') {
+      playPokeSound();
+    } else {
+      executeAssistantAction('pet_companion');
+    }
     if (fromDock) petSignal += 1;
     statusText = reaction.status;
     speakCompanion(reaction.speech);
+  }
+
+  async function handleClipboardIntent() {
+    statusText = 'Checking your clipboard... 📋';
+    try {
+      const res = await analyzeClipboardWithAI('summarize');
+      statusText = res.text;
+      speakCompanion(res.text);
+    } catch {
+      statusText = 'Could not analyze clipboard.';
+    }
+  }
+
+  function handleFileDrop(e: DragEvent) {
+    if (!e.dataTransfer || !e.dataTransfer.files || e.dataTransfer.files.length === 0) return;
+    const file = e.dataTransfer.files[0];
+    const name = file.name.toLowerCase();
+    if (name.endsWith('.vrm') || name.endsWith('.glb')) {
+      const blobUrl = URL.createObjectURL(file);
+      const customName = file.name.replace(/\.(vrm|glb)$/i, '');
+      profileStore.updateProfile({
+        avatar: 'custom_vrm',
+        customVrmUrl: blobUrl,
+        customVrmName: customName,
+      });
+      playLevelUpSound();
+      statusText = `Loaded custom companion avatar: ${customName}! ✨`;
+      triggerVrmGesture('cheer');
+    }
   }
 
   function hideWindow() {
@@ -1122,7 +1233,7 @@
     }
   }
 
-  function openAssistantTab(tab: 'notes' | 'tasks' | 'focus' | 'wellness' | 'ideate' | 'web' | 'mood' | 'settings') {
+  function openAssistantTab(tab: 'notes' | 'tasks' | 'focus' | 'wardrobe' | 'wellness' | 'ideate' | 'web' | 'mood' | 'settings') {
     activeAssistantTab = tab;
     showAssistantDrawer = true;
     showStats = false;
@@ -1248,15 +1359,20 @@
       }, 4000);
     }
 
-    const handleFocus = () => {
-      speechRecognizer?.ensureActive?.();
-    };
+    activeAppStore.startMonitoring(4000);
+
+    if (isFullscreenHeight) {
+      invokeTauri('set_fullscreen_height', { enable: true });
+    }
+
     window.addEventListener('focus', handleFocus);
     window.addEventListener('paste', handleWindowPaste);
   });
 
   onDestroy(() => {
     isDestroyed = true;
+    activeAppStore.stopMonitoring();
+    soundscapeStore.stop();
     window.removeEventListener('focus', handleFocus);
     window.removeEventListener('paste', handleWindowPaste);
     if (wsReconnectTimer) {
@@ -1281,10 +1397,32 @@
     }
   });
 
+  $: if (
+    $focusStore.isActive &&
+    $activeAppStore.category === 'distraction' &&
+    $activeAppStore.timeInAppSeconds > 25
+  ) {
+    if (activeAppStore.canTriggerDistractionNudge()) {
+      playKnockSound();
+      triggerVrmGesture('knock');
+      const nudge = `Ahem... ${$profileStore.userName}! We're in a focus sprint on "${$focusStore.taskName || 'our goal'}". Let's stay on track! 🌸`;
+      statusText = nudge;
+      speakCompanion(nudge);
+    }
+  }
+
   $: petStats = mood.stats;
 </script>
 
-<main class="mochi-app-root" class:ui-hidden={uiHidden}>
+<svelte:window on:keydown={handleGlobalKeydown} />
+
+<main
+  class="mochi-app-root"
+  class:ui-hidden={uiHidden}
+  class:fullscreen-height={isFullscreenHeight}
+  on:dragover|preventDefault|stopPropagation
+  on:drop|preventDefault|stopPropagation={handleFileDrop}
+>
   <!-- First-time Onboarding Modal -->
   {#if !$profileStore.onboardingCompleted}
     <OnboardingModal on:completed={handleOnboardingCompleted} />
@@ -1378,6 +1516,14 @@
         >
           {uiHidden ? '👁️' : '🙈'}
         </button>
+        <button
+          class="icon-btn"
+          class:ui-toggle-on={isFullscreenHeight}
+          on:click={toggleFullscreenHeight}
+          title={isFullscreenHeight ? 'Exit Full Screen Height (Return to compact widget)' : 'Full Screen Height (Match screen height) ↕️'}
+        >
+          {isFullscreenHeight ? '🗗' : '⛶'}
+        </button>
         <button class="icon-btn" on:click={() => handleCaptureScreen(true)} title="Capture Screen / Area 📸">
           📸
         </button>
@@ -1434,6 +1580,8 @@
   {#if showAssistantDrawer}
     <AssistantDrawer
       bind:activeTab={activeAssistantTab}
+      {isFullscreenHeight}
+      on:toggleFullscreenHeight={toggleFullscreenHeight}
       on:openMorningBriefing={() => triggerMorningBriefingManual()}
       on:close={() => (showAssistantDrawer = false)}
     />
@@ -1441,10 +1589,14 @@
 
   <!-- Main Interactive Pet Character -->
   <section class="canvas-section">
-    {#if $profileStore.avatar === 'vrm' || $profileStore.avatar === 'qiqi'}
+    {#if $profileStore.avatar === 'vrm' || $profileStore.avatar === 'qiqi' || $profileStore.avatar === 'custom_vrm'}
       {#key $profileStore.avatar}
         <Vrm3DCanvas
-          modelUrl={$profileStore.avatar === 'qiqi' ? '/models/qiqi.vrm' : '/models/mina.vrm'}
+          modelUrl={$profileStore.avatar === 'custom_vrm' && $profileStore.customVrmUrl
+            ? $profileStore.customVrmUrl
+            : $profileStore.avatar === 'qiqi'
+            ? '/models/qiqi.vrm'
+            : '/models/mina.vrm'}
           mood={$mood}
           {isListening}
           isSpeaking={$isSpeaking}
@@ -1455,6 +1607,7 @@
           energy={$petStats.energy}
           name={$profileStore.petName}
           compact={uiHidden}
+          fullHeight={isFullscreenHeight}
           {petSignal}
           {feedSignal}
           {gestureCmd}
@@ -1473,12 +1626,14 @@
         energy={$petStats.energy}
         name={$profileStore.petName}
         compact={uiHidden}
+        fullHeight={isFullscreenHeight}
         {petSignal}
         {feedSignal}
         on:pet={() => handlePet('head', false)}
       />
     {:else}
       <PetCanvas
+        petType={$profileStore.avatar}
         mood={$mood}
         {isListening}
         isSpeaking={$isSpeaking}
@@ -1489,6 +1644,7 @@
         energy={$petStats.energy}
         name={$profileStore.petName}
         compact={uiHidden}
+        fullHeight={isFullscreenHeight}
         {petSignal}
         {feedSignal}
         on:pet={() => handlePet('head', false)}
@@ -1635,8 +1791,8 @@
   :global(#app) {
     margin: 0;
     padding: 0;
-    width: 360px;
-    height: 520px;
+    width: 100%;
+    height: 100%;
     overflow: hidden;
     background: transparent !important;
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
@@ -1645,8 +1801,8 @@
   }
 
   .mochi-app-root {
-    width: 360px;
-    height: 520px;
+    width: 100%;
+    height: 100%;
     box-sizing: border-box;
     display: flex;
     flex-direction: column;
@@ -1656,6 +1812,11 @@
     background: transparent;
     position: relative;
     overflow: hidden;
+    transition: padding 0.25s ease;
+  }
+
+  .mochi-app-root.fullscreen-height {
+    padding: 10px 16px 14px 16px;
   }
 
   .top-nav {

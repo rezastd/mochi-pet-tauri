@@ -130,7 +130,7 @@ export function createVAD(options: VADOptions): VADController {
       const { MicVAD } = await import('@ricky0123/vad-web');
 
       activeMicVad = await MicVAD.new({
-        stream,
+        getStream: async () => stream,
         baseAssetPath: '/vad/',
         onnxWASMBasePath: '/vad/',
         ortConfig: (ort: any) => {
@@ -140,9 +140,9 @@ export function createVAD(options: VADOptions): VADController {
         },
         positiveSpeechThreshold: options.positiveSpeechThreshold ?? 0.5,
         negativeSpeechThreshold: options.negativeSpeechThreshold ?? 0.35,
-        minSpeechFrames: options.minSpeechFrames ?? 3,
-        preSpeechPadFrames: 10,
-        redemptionFrames: 12,
+        minSpeechMs: options.minSpeechFrames ? options.minSpeechFrames * 32 : 100,
+        preSpeechPadMs: 320,
+        redemptionMs: 400,
         onSpeechStart: () => {
           if (isRunning) {
             options.onSpeechStart?.();

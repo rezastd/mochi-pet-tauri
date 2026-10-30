@@ -16,17 +16,33 @@ Mochi lives borderless and transparent on your desktop, pops up when you're idle
 ## ✨ Features
 
 ### 🐾 1. Interactive 2D, 2.5D & 3D Companion Avatars
-- **4 Playable Characters**:
+- **Playable Characters & Drag-and-Drop .VRM Loading**:
   - **🍡 Mochi**: Classic squishy 2D interactive SVG Tamagotchi dumpling.
   - **👧 Anime Girl**: 2.5D layered animated sprite puppet.
   - **🌸 Mina 3D**: Full VRM 1.0 3D anime model with spring-bone hair physics and soft lighting.
   - **❄️ Qiqi 3D**: Rich VRM 1.0 humanoid companion with optimized PBR/MToon shaders.
+  - **📁 Custom .VRM Models**: Drag & drop any `.vrm` or `.glb` avatar file directly onto Mochi to load your own custom 3D companion model on the fly!
 - **Procedural Cursor Gaze**: Eyes, head, neck, and spine smoothly track your mouse cursor anywhere on your monitor (via native Rust OS cursor tracking).
 - **Viseme Lip-Sync**: Realistic procedural mouth morphs (`aa`, `ih`, `ou`, `ee`, `oh`) synced to audio playback.
-- **Expressive Gestures**: `wave`, `eat`, `headpat`, `poke`, `stretch`, `lookAround`, `twirl`, `nod`, and music-reactive dancing.
+- **Expressive Gestures**: `wave`, `eat`, `headpat`, `poke`, `stretch`, `lookAround`, `turn`, `twirl`, `nod`, plus **`knock`** (screen knock), **`shy`** (blush), **`cheer`** (victory bounce), and **`sleep`** (snooze).
 - **1-Click Character Switcher**: Switch companions anytime directly from the top status pill (`• Matcha`) or the **🎀 Wardrobe** tab.
 
-### 🎙️ 2. Voice & Speech Architecture
+### 🧠 2. Long-Term Episodic Memory
+- **Persistent Personal Memory**: Remembers facts, user preferences, current coding projects, daily habits, and achievements across desktop restarts.
+- **Contextual Recall Injection**: Top relevant memories are dynamically retrieved and supplied to local/cloud LLMs without breaking token budgets.
+- **Zero-Latency Heuristic Learning**: Automatically learns facts when you speak or type (*"I love green tea"*, *"I'm working on a Tauri app"*).
+- **Dedicated Memory Manager**: Full **🧠 Memory** tab in the Assistant Drawer to view, filter, search, add, or delete memories with complete user privacy.
+
+### 🖥️ 3. Ambient Desktop & OS Context Intelligence
+- **Active App & Window Sensing**: Rust backend queries the frontmost active application on macOS to adapt Mochi's behavior.
+- **Pomodoro Distraction Guard**: If you switch to YouTube, Reddit, or other distraction apps during a focus sprint for > 20s, Mochi gently raps on the glass (`knock` gesture) with a spoken reminder to stay on track.
+- **📋 Clipboard Copilot**: 1-click or voice-activated AI actions on your clipboard: *Explain Code*, *Fix Error / Diagnose*, *Summarize*, and *Translate*.
+
+### 🔊 4. Procedural Sound FX & Ambient Soundscape
+- **Zero-Dependency Web Audio Foley**: Pure synthesized audio design for gentle feedback: pokes (boing), pats (warm chime), snacks (munch), task completion (fanfare), and glass knocks.
+- **Focus Ambient Soundscape**: Procedurally generated **Gentle Rain 🌧️**, **Ocean Waves 🌊**, and **Cozy Lo-Fi Pad ☕** with live volume controls to accompany Pomodoro sprints.
+
+### 🎙️ 5. Voice & Speech Architecture
 - **⚡ Native On-Device ASR (macOS)**: Uses WebKit's native Web Speech API (Apple Speech Dictation) for zero network latency and private, offline transcription.
 - **🎙️ Silero VAD**: Voice Activity Detection via ONNX WebAssembly with energy fallback to detect voice intent in real time.
 - **⚡ Instant Barge-In**: Interrupt your companion mid-sentence anytime you start speaking. Audio immediately halts and pivots to your new question.
@@ -211,6 +227,9 @@ python3 example_server.py --port 8765
 | `lm_studio_chat` | `payload_json`, `base_url`, `api_key` | `Result<String, String>` | Dispatches chat completions to local or remote OpenAI-compatible endpoints. |
 | `web_search` | `query`, `max_results`, `engine`, `api_key` | `Result<SearchResponse, String>` | Queries live web search engines with automatic fallbacks. |
 | `web_fetch` | `url`, `max_chars` | `Result<WebFetchResult, String>` | Fetches webpage contents and extracts clean, readable text. |
+| `get_active_app` | — | `Result<ActiveAppInfo, String>` | Queries frontmost application name and window title on desktop. |
+| `read_clipboard` | — | `Result<ClipboardContent, String>` | Reads system clipboard contents safely with character length. |
+| `write_clipboard` | `text: String` | `Result<bool, String>` | Writes text directly to the system clipboard. |
 
 ---
 

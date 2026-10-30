@@ -12,7 +12,7 @@ import * as THREE from 'three';
 import type { VRM, VRMHumanBoneName } from '@pixiv/three-vrm';
 import type { MoodType } from '../mood';
 
-export type Gesture = 'wave' | 'eat' | 'headpat' | 'poke' | 'stretch' | 'lookAround' | 'turn' | 'twirl' | 'nod';
+export type Gesture = 'wave' | 'eat' | 'headpat' | 'poke' | 'stretch' | 'lookAround' | 'turn' | 'twirl' | 'nod' | 'knock' | 'shy' | 'cheer' | 'sleep';
 
 const GESTURE_DURATION: Record<Gesture, number> = {
   wave: 2.4,
@@ -24,6 +24,10 @@ const GESTURE_DURATION: Record<Gesture, number> = {
   turn: 4.5,
   twirl: 2.4,
   nod: 1.1,
+  knock: 2.2,
+  shy: 2.5,
+  cheer: 2.6,
+  sleep: 3.5,
 };
 
 export interface RigInputs {
@@ -421,6 +425,53 @@ export class VrmAnimator {
       case 'nod': {
         add(pose, 'head', Math.sin(p * 11) * 0.14 * w, 0, 0);
         ex.happy = Math.max(ex.happy ?? 0, 0.4 * w);
+        return 0;
+      }
+      case 'knock': {
+        // Leans toward screen and raps/knocks twice on the glass
+        hips.z += 0.035 * w;
+        hips.y += 0.01 * w;
+        const tap = Math.sin(p * 13) * 0.25;
+        mix(pose, 'rightUpperArm', -1.2, 0.15, 0.4, w);
+        mix(pose, 'rightLowerArm', 0, 1.8 + tap, 0, w);
+        mix(pose, 'rightHand', 0.2, 0, tap * 0.5, w);
+        add(pose, 'head', 0.08 * w, 0, 0);
+        ex.surprised = Math.max(ex.surprised ?? 0, 0.45 * w);
+        return 0;
+      }
+      case 'shy': {
+        // Hands brought shyly to chest with head tilt and sweet blush
+        mix(pose, 'leftUpperArm', -0.5, 0.3, -0.6, w);
+        mix(pose, 'rightUpperArm', -0.5, -0.3, 0.6, w);
+        mix(pose, 'leftLowerArm', 0, -1.45, 0, w);
+        mix(pose, 'rightLowerArm', 0, 1.45, 0, w);
+        add(pose, 'head', 0.14 * w, 0, -0.12 * w);
+        ex.relaxed = Math.max(ex.relaxed ?? 0, 0.75 * w);
+        ex.happy = Math.max(ex.happy ?? 0, 0.5 * w);
+        return 0;
+      }
+      case 'cheer': {
+        // Double fist-pump victory cheer with enthusiastic bounce
+        const pump = Math.sin(p * 10) * 0.2;
+        mix(pose, 'leftUpperArm', -0.2, 0, 1.35, w);
+        mix(pose, 'rightUpperArm', -0.2, 0, -1.35, w);
+        mix(pose, 'leftLowerArm', 0, 0, 0.65 + pump, w);
+        mix(pose, 'rightLowerArm', 0, 0, -0.65 - pump, w);
+        add(pose, 'head', -0.12 * w, 0, 0);
+        hips.y += Math.abs(Math.sin(p * 7)) * 0.025 * w;
+        ex.happy = Math.max(ex.happy ?? 0, 1.0 * w);
+        return 0;
+      }
+      case 'sleep': {
+        // Sleepy snooze with drooping head and closed eyes
+        add(pose, 'head', 0.2 * w, 0, 0.06 * w);
+        add(pose, 'neck', 0.1 * w, 0, 0);
+        add(pose, 'spine', 0.08 * w, 0, 0);
+        mix(pose, 'leftUpperArm', 0, 0, -0.2, w * 0.5);
+        mix(pose, 'rightUpperArm', 0, 0, 0.2, w * 0.5);
+        hips.y -= 0.015 * w;
+        ex.blink = Math.max(ex.blink ?? 0, 0.95 * w);
+        ex.relaxed = Math.max(ex.relaxed ?? 0, 0.85 * w);
         return 0;
       }
     }

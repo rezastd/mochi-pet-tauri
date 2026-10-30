@@ -1,7 +1,17 @@
 import { writable, get } from 'svelte/store';
 
 /** Which companion character is rendered on the desktop. */
-export type AvatarType = 'mochi' | 'anime' | 'vrm' | 'qiqi';
+export type AvatarType =
+  | 'mochi'
+  | 'cat'
+  | 'shiba'
+  | 'bunny'
+  | 'penguin'
+  | 'dino'
+  | 'anime'
+  | 'vrm'
+  | 'qiqi'
+  | 'custom_vrm';
 export type ModelMode = 'local' | 'api';
 export type ApiPreset = 'openai' | 'groq' | 'openrouter' | 'custom';
 
@@ -14,6 +24,8 @@ export interface UserProfile {
   remindersEnabled: boolean;
   theme: 'cozy' | 'matcha' | 'sakura';
   avatar: AvatarType;
+  customVrmUrl?: string;
+  customVrmName?: string;
   userCity: string;
   // Speech & LLM Brain Model Configuration:
   modelMode: ModelMode;

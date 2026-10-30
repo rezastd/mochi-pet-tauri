@@ -9,7 +9,7 @@
   },
   "dependencies": {
     "@pixiv/three-vrm": "^3.5.5",
-    "@ricky0123/vad-web": "^0.0.22",
+    "@ricky0123/vad-web": "^0.0.31",
     "@tauri-apps/api": "^2.1.0",
     "@tauri-apps/plugin-global-shortcut": "^2.0.0",
     "three": "^0.180.0"
