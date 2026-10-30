@@ -22,6 +22,7 @@
   import { setRealisticMaterials } from './lib/vrm/materials';
   import { gamificationStore } from './lib/gamification';
   import { syncVrmWardrobe } from './lib/vrm/wardrobe';
+  import { profileStore } from './lib/profile';
 
   export let mood: MoodType = 'happy';
   export let isListening = false;
@@ -457,7 +458,8 @@
         if (ev.total) loadProgress = Math.round((ev.loaded / ev.total) * 100);
       });
       const loaded = gltf.userData.vrm as VRM | undefined;
-      if (!loaded) throw new Error('File is not a VRM model');
+      if (!loaded) throw new Error('File is not a VRM model. Please import a .vrm file.');
+
       try {
         VRMUtils.removeUnnecessaryVertices(gltf.scene);
         VRMUtils.combineSkeletons(gltf.scene);
@@ -506,6 +508,13 @@
       console.error('[Vrm3D] Failed to load model', err);
       loadError = err instanceof Error ? err.message : String(err);
     }
+  }
+
+  function revertToDefault() {
+    profileStore.removeCustomAvatar();
+    loadError = '';
+    currentLoadedUrl = '/models/mina.vrm';
+    loadModel('/models/mina.vrm');
   }
 
   onMount(() => {
@@ -560,6 +569,9 @@
       <div class="loading">
         {#if loadError}
           🌸<span>Couldn't load 3D model<br /><small>{loadError}</small></span>
+          <button type="button" class="fallback-btn" on:click={revertToDefault}>
+            Switch back to Mina
+          </button>
         {:else}
           <div class="spinner"></div>
           <span>Loading {name}… {loadProgress}%</span>
@@ -708,6 +720,27 @@
   .loading small {
     font-size: 9px;
     opacity: 0.8;
+  }
+
+  .fallback-btn {
+    pointer-events: auto;
+    margin-top: 10px;
+    padding: 6px 14px;
+    border-radius: 999px;
+    background: #ff7aa8;
+    color: white;
+    border: none;
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+    box-shadow: 0 4px 10px rgba(255, 122, 168, 0.35);
+    transition: transform 0.15s ease, background 0.15s ease;
+    -webkit-app-region: no-drag;
+  }
+
+  .fallback-btn:hover {
+    background: #f43f5e;
+    transform: scale(1.04);
   }
 
   .spinner {

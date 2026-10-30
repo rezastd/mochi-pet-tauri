@@ -115,6 +115,18 @@ function createProfileStore() {
         return next;
       });
     },
+    removeCustomAvatar: () => {
+      update((prev) => {
+        const next: UserProfile = {
+          ...prev,
+          avatar: prev.avatar === 'custom_vrm' ? 'vrm' : prev.avatar,
+        };
+        delete next.customVrmUrl;
+        delete next.customVrmName;
+        saveProfileToStorage(next);
+        return next;
+      });
+    },
     resetOnboarding: () => {
       update((prev) => {
         const next: UserProfile = { ...prev, onboardingCompleted: false };

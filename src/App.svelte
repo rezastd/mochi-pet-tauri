@@ -1163,9 +1163,9 @@
     if (!e.dataTransfer || !e.dataTransfer.files || e.dataTransfer.files.length === 0) return;
     const file = e.dataTransfer.files[0];
     const name = file.name.toLowerCase();
-    if (name.endsWith('.vrm') || name.endsWith('.glb')) {
+    if (name.endsWith('.vrm')) {
       const blobUrl = URL.createObjectURL(file);
-      const customName = file.name.replace(/\.(vrm|glb)$/i, '');
+      const customName = file.name.replace(/\.vrm$/i, '');
       profileStore.updateProfile({
         avatar: 'custom_vrm',
         customVrmUrl: blobUrl,
@@ -1590,7 +1590,7 @@
   <!-- Main Interactive Pet Character -->
   <section class="canvas-section">
     {#if $profileStore.avatar === 'vrm' || $profileStore.avatar === 'qiqi' || $profileStore.avatar === 'custom_vrm'}
-      {#key $profileStore.avatar}
+      {#key `${$profileStore.avatar}:${$profileStore.customVrmUrl || ''}`}
         <Vrm3DCanvas
           modelUrl={$profileStore.avatar === 'custom_vrm' && $profileStore.customVrmUrl
             ? $profileStore.customVrmUrl

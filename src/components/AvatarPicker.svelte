@@ -40,12 +40,18 @@
     dispatch('change', id);
   }
 
+  function removeCustomModel() {
+    profileStore.removeCustomAvatar();
+    value = 'vrm';
+    dispatch('change', 'vrm');
+  }
+
   function handleFileSelected(e: Event) {
     const input = e.target as HTMLInputElement;
     if (!input.files || input.files.length === 0) return;
     const file = input.files[0];
     const blobUrl = URL.createObjectURL(file);
-    const customName = file.name.replace(/\.(vrm|glb)$/i, '');
+    const customName = file.name.replace(/\.vrm$/i, '');
 
     profileStore.updateProfile({
       avatar: 'custom_vrm',
@@ -54,6 +60,7 @@
     });
     value = 'custom_vrm';
     dispatch('change', 'custom_vrm');
+    input.value = '';
   }
 </script>
 
@@ -166,6 +173,15 @@
           <span class="badge-pet">PET</span>
         {/if}
       </div>
+      {#if opt.id === 'custom_vrm'}
+        <button
+          type="button"
+          class="remove-custom-btn"
+          title="Remove custom model"
+          aria-label="Remove custom model"
+          on:click|stopPropagation|preventDefault={removeCustomModel}
+        >✕</button>
+      {/if}
       <span class="label">{opt.label}</span>
       <span class="desc">{opt.desc}</span>
     </button>
@@ -214,6 +230,7 @@
   }
 
   .avatar-card {
+    position: relative;
     display: flex;
     flex-direction: column;
     align-items: center;
@@ -227,6 +244,34 @@
     font-family: inherit;
     text-align: center;
     -webkit-app-region: no-drag;
+  }
+
+  .remove-custom-btn {
+    position: absolute;
+    top: 5px;
+    right: 5px;
+    width: 20px;
+    height: 20px;
+    border-radius: 50%;
+    background: rgba(239, 68, 68, 0.9);
+    color: #fff;
+    border: none;
+    font-size: 11px;
+    font-weight: 700;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: transform 0.15s ease, background 0.15s ease;
+    z-index: 5;
+    padding: 0;
+    line-height: 1;
+    box-shadow: 0 2px 5px rgba(0, 0, 0, 0.2);
+  }
+
+  .remove-custom-btn:hover {
+    background: rgb(220, 38, 38);
+    transform: scale(1.15);
   }
 
   .avatar-card:hover {

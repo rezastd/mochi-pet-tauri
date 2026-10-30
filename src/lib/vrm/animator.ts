@@ -77,6 +77,8 @@ const SEGMENTS = ['Proximal', 'Intermediate', 'Distal'] as const;
 
 export class VrmAnimator {
   private vrm: VRM;
+  private isVrm0 = false;
+  private restArmPitch = 0;
   private gesture: Gesture | null = null;
   private gestureT = 0;
   private gestureSide = 1;
@@ -97,6 +99,24 @@ export class VrmAnimator {
     this.expr = Object.fromEntries(EXPRESSIONS.map((e) => [e, 0])) as Record<Expr, number>;
     const hips = this.bone('hips');
     if (hips) this.hipsRest.copy(hips.position);
+
+    const lLower = this.bone('leftLowerArm');
+    // VRM 0.0 models face -Z with character left along -X.
+    // VRM 1.0 models face +Z with character left along +X.
+    this.isVrm0 = vrm.meta?.metaVersion === '0' || (lLower ? lLower.position.x < -0.01 : false);
+
+    // Compute resting pitch angle for arms (handles models authored in A-pose instead of T-pose)
+    if (lLower) {
+      const armSpan = Math.hypot(lLower.position.x, lLower.position.y);
+      if (armSpan > 0.01) {
+        // T-pose dy ≈ 0 => restArmPitch ≈ 0. A-pose dy < 0 => restArmPitch < 0.
+        this.restArmPitch = clamp(Math.atan2(lLower.position.y, Math.abs(lLower.position.x)), -1.2, 0.2);
+      }
+    }
+
+    if (this.isVrm0 && Math.abs(this.vrm.scene.rotation.y) < 0.01) {
+      this.vrm.scene.rotation.y = Math.PI;
+    }
   }
 
   private bone(name: VRMHumanBoneName) {
@@ -126,8 +146,13 @@ export class VrmAnimator {
     const exprTarget: Partial<Record<Expr, number>> = {};
 
     // ---------- Base: relaxed standing ----------
-    add(pose, 'leftUpperArm', 0.06, 0, -1.33);
-    add(pose, 'rightUpperArm', 0.06, 0, 1.33);
+    // Desired arm angle is ~ -76° (-1.33 rad) relative to horizontal T-pose.
+    // Compensate for resting pitch so A-pose models don't over-rotate into the hips.
+    const leftArmZ = -1.33 - this.restArmPitch;
+    const rightArmZ = 1.33 + this.restArmPitch;
+
+    add(pose, 'leftUpperArm', 0.06, 0, leftArmZ);
+    add(pose, 'rightUpperArm', 0.06, 0, rightArmZ);
     add(pose, 'leftLowerArm', 0, -0.26, 0);
     add(pose, 'rightLowerArm', 0, 0.26, 0);
     add(pose, 'leftHand', 0, 0, -0.08);
@@ -295,12 +320,26 @@ export class VrmAnimator {
       if (!node) continue;
       this.euler.set(r[0], r[1], r[2], 'XYZ');
       this.quat.setFromEuler(this.euler);
+      if (this.isVrm0) {
+        // VRM 0.0 coordinate frame is rotated 180° around Y relative to VRM 1.0 (faces -Z, left is -X).
+        // Conjugating by Ry(pi): (x, y, z, w) -> (-x, y, -z, w)
+        this.quat.set(-this.quat.x, this.quat.y, -this.quat.z, this.quat.w);
+      }
       node.quaternion.slerp(this.quat, k);
     }
     const hips = this.bone('hips');
-    if (hips) hips.position.lerp(this.hipsRest.clone().add(hipsOffset), damp(12, dt));
+    if (hips) {
+      const offset = hipsOffset.clone();
+      if (this.isVrm0) {
+        offset.x = -offset.x;
+        offset.z = -offset.z;
+      }
+      hips.position.lerp(this.hipsRest.clone().add(offset), damp(12, dt));
+    }
 
-    this.vrm.scene.rotation.y += (rootYaw - this.vrm.scene.rotation.y) * damp(input.userYaw !== 0 ? 18 : 5, dt);
+    const baseYaw = this.isVrm0 ? Math.PI : 0;
+    const targetYaw = baseYaw + rootYaw;
+    this.vrm.scene.rotation.y += (targetYaw - this.vrm.scene.rotation.y) * damp(input.userYaw !== 0 ? 18 : 5, dt);
 
     const em = this.vrm.expressionManager;
     if (em) {
