@@ -1,6 +1,7 @@
 import { writable, get } from 'svelte/store';
 import { profileStore } from './profile';
 import { mood } from './mood';
+import { gamificationStore } from './gamification';
 
 export type UserMoodRating = 'great' | 'calm' | 'tired' | 'stressed' | 'overwhelmed';
 
@@ -96,6 +97,7 @@ function createMoodTrackerStore() {
 
       mood.addAffection(20);
       mood.setExcited();
+      gamificationStore.awardExpAndCoins(30, 8, 'Mood reflection');
       return entry;
     },
     getTodayEntry: (): UserMoodEntry | undefined => {

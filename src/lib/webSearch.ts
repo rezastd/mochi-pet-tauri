@@ -31,7 +31,7 @@ export async function performWebSearch(
   query: string,
   options?: {
     maxResults?: number;
-    engine?: 'bing' | 'wikipedia' | 'auto';
+    engine?: 'bing' | 'wikipedia' | 'news' | 'google_news' | 'auto';
     apiKey?: string;
   }
 ): Promise<WebSearchResponse> {
@@ -81,13 +81,32 @@ export async function performWebSearch(
     // console.debug('Mochi server web search unavailable, falling back:', err);
   }
 
-  // 3. Browser direct Wikipedia fallback
+  // 3. Browser direct Wikipedia full-text fallback
   try {
     const encoded = encodeURIComponent(q);
-    const wikiUrl = `https://en.wikipedia.org/w/api.php?action=opensearch&search=${encoded}&limit=${maxResults}&namespace=0&format=json&origin=*`;
-    const resp = await fetch(wikiUrl);
+    const wikiFulltextUrl = `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encoded}&utf8=&format=json&origin=*&srlimit=${maxResults}`;
+    const resp = await fetch(wikiFulltextUrl);
     if (resp.ok) {
       const data = await resp.json();
+      const hits = data?.query?.search || [];
+      if (Array.isArray(hits) && hits.length > 0) {
+        const results: WebSearchResultItem[] = hits.map((h: any) => ({
+          title: h.title || '',
+          url: `https://en.wikipedia.org/wiki/${encodeURIComponent((h.title || '').replace(/ /g, '_'))}`,
+          snippet: (h.snippet || '').replace(/<[^>]+>/g, '').trim(),
+        })).filter((r: WebSearchResultItem) => Boolean(r.title));
+
+        if (results.length > 0) {
+          return { query: q, results, source: 'wikipedia_fulltext_browser' };
+        }
+      }
+    }
+
+    // Secondary browser fallback: OpenSearch
+    const wikiUrl = `https://en.wikipedia.org/w/api.php?action=opensearch&search=${encoded}&limit=${maxResults}&namespace=0&format=json&origin=*`;
+    const resp2 = await fetch(wikiUrl);
+    if (resp2.ok) {
+      const data = await resp2.json();
       if (Array.isArray(data) && data.length >= 4) {
         const titles: string[] = data[1] || [];
         const snippets: string[] = data[2] || [];

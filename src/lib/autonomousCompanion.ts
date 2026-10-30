@@ -44,7 +44,7 @@ export class AutonomousCompanion {
     this.config = config;
   }
 
-  public async start() {
+  public async start(sharedStream?: MediaStream | null) {
     if (this.isRunning) return;
     this.isRunning = true;
     this.lastInteractionTime = Date.now();
@@ -52,8 +52,15 @@ export class AutonomousCompanion {
     // Start idle & ambient behavior clock (checks every 4s)
     this.tickerInterval = window.setInterval(() => this.tickAmbientBehavior(), 4000);
 
-    // Initialize microphone audio analyzer for ambient music listening
-    await this.initMusicListener();
+    // Attach shared microphone stream if already available (avoids second getUserMedia in WKWebView)
+    if (sharedStream) {
+      this.attachStream(sharedStream);
+    }
+  }
+
+  public attachStream(stream: MediaStream) {
+    if (!this.isRunning || this.analyser) return;
+    this.initMusicListener(stream);
   }
 
   public recordInteraction() {
@@ -136,20 +143,18 @@ export class AutonomousCompanion {
   }
 
   /**
-   * Sets up real-time Web Audio API frequency analysis on microphone input to detect ambient music
+   * Sets up real-time Web Audio API frequency analysis on the shared microphone stream
+   * (never calls getUserMedia directly, preventing WKWebView from muting VAD's track).
    */
-  private async initMusicListener() {
+  private initMusicListener(stream: MediaStream) {
     try {
-      this.micStream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: false, // Allow ambient/speaker music to pass through
-          noiseSuppression: false,
-          autoGainControl: false,
-        },
-      });
+      this.micStream = stream;
 
       const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
-      this.audioContext = new AudioCtx({ sampleRate: 22050 });
+      this.audioContext = new AudioCtx();
+      if (this.audioContext.state === 'suspended') {
+        this.audioContext.resume().catch(() => {});
+      }
       const source = this.audioContext.createMediaStreamSource(this.micStream);
 
       this.analyser = this.audioContext.createAnalyser();
@@ -159,7 +164,7 @@ export class AutonomousCompanion {
 
       this.analyzeAudioFrame();
     } catch (e) {
-      console.warn('[AutonomousCompanion] Ambient music listener could not initialize microphone:', e);
+      console.warn('[AutonomousCompanion] Ambient music listener could not attach stream:', e);
     }
   }
 
@@ -239,10 +244,9 @@ export class AutonomousCompanion {
       clearInterval(this.tickerInterval);
       this.tickerInterval = null;
     }
-    if (this.micStream) {
-      this.micStream.getTracks().forEach((t) => t.stop());
-      this.micStream = null;
-    }
+    // Do not stop tracks on shared micStream (owned by vadController)
+    this.micStream = null;
+    this.analyser = null;
     if (this.audioContext && this.audioContext.state !== 'closed') {
       this.audioContext.close().catch(() => {});
       this.audioContext = null;

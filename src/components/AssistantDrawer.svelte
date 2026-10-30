@@ -33,8 +33,20 @@
   } from '../lib/webSearch';
   import { onMount } from 'svelte';
   import AvatarPicker from './AvatarPicker.svelte';
+  import { focusStore } from '../lib/focus';
+  import { gamificationStore, COSMETICS_CATALOG } from '../lib/gamification';
 
-  export let activeTab: 'notes' | 'tasks' | 'wellness' | 'ideate' | 'web' | 'mood' | 'settings' = 'notes';
+  export let activeTab: 'notes' | 'tasks' | 'focus' | 'wardrobe' | 'wellness' | 'ideate' | 'web' | 'mood' | 'settings' = 'notes';
+
+  let focusTaskInput = '';
+
+  function formatMinutes(seconds: number): string {
+    return String(Math.floor(seconds / 60)).padStart(2, '0');
+  }
+
+  function formatSeconds(seconds: number): string {
+    return String(seconds % 60).padStart(2, '0');
+  }
 
   const dispatch = createEventDispatcher();
 
@@ -63,7 +75,7 @@
 
   // Web Settings state
   let editWebSearchEnabled = $profileStore.webSearchEnabled !== false;
-  let editDefaultSearchEngine: 'auto' | 'bing' | 'wikipedia' = $profileStore.defaultSearchEngine || 'auto';
+  let editDefaultSearchEngine: 'auto' | 'news' | 'wikipedia' | 'bing' = ($profileStore.defaultSearchEngine as any) || 'auto';
   let editTavilyApiKey = $profileStore.tavilyApiKey || '';
   let showTavilyKey = false;
 
@@ -176,6 +188,7 @@
   // Settings state
   let editPetName = $profileStore.petName;
   let editUserName = $profileStore.userName;
+  let editUserCity = $profileStore.userCity || '';
   let waterInterval = $profileStore.waterReminderMinutes;
   let stretchInterval = $profileStore.stretchReminderMinutes;
   let remindersToggle = $profileStore.remindersEnabled;
@@ -199,7 +212,7 @@
   async function handleGenerateIdea(customPrompt?: string) {
     const topic = (customPrompt || ideationInput).trim() || 'a creative desktop pet feature';
     isGeneratingIdea = true;
-    brainstormResult = 'Brainstorming with LFM3... 💡';
+    brainstormResult = `Brainstorming with ${$profileStore.petName}... 💡`;
     mood.setExcited();
 
     const targetUser = safeUserName($profileStore.userName, $profileStore.petName);
@@ -215,7 +228,7 @@
 
     if (res.ok && res.text) {
       brainstormResult = res.text;
-      speakText(`Here's an idea brainstormed with LFM3!`);
+      speakText(`Here's an idea brainstormed for you!`);
       isGeneratingIdea = false;
       return;
     }
@@ -334,6 +347,8 @@
     profileStore.updateProfile({
       petName: editPetName.trim() || 'Mochi',
       userName: editUserName.trim() || 'Friend',
+      avatar: $profileStore.avatar,
+      userCity: editUserCity.trim(),
       waterReminderMinutes: Number(waterInterval) || 45,
       stretchReminderMinutes: Number(stretchInterval) || 60,
       remindersEnabled: remindersToggle,
@@ -381,6 +396,22 @@
         title="Tasks"
       >
         ✅ Tasks
+      </button>
+      <button
+        class="tab-btn"
+        class:active={activeTab === 'focus'}
+        on:click={() => (activeTab = 'focus')}
+        title="Pomodoro & Focus Timer"
+      >
+        🍅 Focus
+      </button>
+      <button
+        class="tab-btn"
+        class:active={activeTab === 'wardrobe'}
+        on:click={() => (activeTab = 'wardrobe')}
+        title="Level, Rewards & 3D Accessories"
+      >
+        🎀 Wardrobe
       </button>
       <button
         class="tab-btn"
@@ -486,9 +517,14 @@
       <div class="tab-pane">
         <div class="task-summary-row">
           <span>{completedTasks} of {$tasksStore.length} completed</span>
-          {#if completedTasks > 0}
-            <button class="link-btn" on:click={tasksStore.clearCompleted}>Clear completed</button>
-          {/if}
+          <div style="display: flex; gap: 6px; align-items: center;">
+            <button class="briefing-pill-btn" on:click={() => dispatch('openMorningBriefing')} title="Open Morning Briefing">
+              🌅 Briefing
+            </button>
+            {#if completedTasks > 0}
+              <button class="link-btn" on:click={tasksStore.clearCompleted}>Clear completed</button>
+            {/if}
+          </div>
         </div>
 
         <div class="input-card">
@@ -520,6 +556,194 @@
               </div>
             {/each}
           {/if}
+        </div>
+      </div>
+
+    <!-- TAB: FOCUS / POMODORO -->
+    {:else if activeTab === 'focus'}
+      <div class="tab-pane focus-pane">
+        <div class="focus-card">
+          <div class="focus-mode-badge" class:break={$focusStore.mode !== 'work'}>
+            {$focusStore.mode === 'work' ? '🍅 WORK SPRINT' : $focusStore.mode === 'longBreak' ? '☕ LONG BREAK' : '🍵 SHORT BREAK'}
+          </div>
+
+          <div class="focus-timer-display" class:paused={$focusStore.isPaused}>
+            {formatMinutes($focusStore.timeLeftSeconds)}:{formatSeconds($focusStore.timeLeftSeconds)}
+          </div>
+
+          {#if $focusStore.taskName}
+            <div class="focus-current-task">
+              <span class="focus-task-label">Goal:</span>
+              <span class="focus-task-name">{$focusStore.taskName}</span>
+            </div>
+          {/if}
+
+          <!-- Duration presets -->
+          {#if !$focusStore.isActive}
+            <div class="duration-presets">
+              <button class="preset-pill" class:active={$focusStore.durationMinutes === 25 && $focusStore.mode === 'work'} on:click={() => focusStore.reset(25, 'work')}>25m</button>
+              <button class="preset-pill" class:active={$focusStore.durationMinutes === 50 && $focusStore.mode === 'work'} on:click={() => focusStore.reset(50, 'work')}>50m</button>
+              <button class="preset-pill" class:active={$focusStore.durationMinutes === 15 && $focusStore.mode === 'work'} on:click={() => focusStore.reset(15, 'work')}>15m</button>
+              <button class="preset-pill" class:active={$focusStore.mode === 'shortBreak'} on:click={() => focusStore.reset(5, 'shortBreak')}>5m Break</button>
+            </div>
+
+            <!-- Task input -->
+            <div class="focus-input-group">
+              <input
+                type="text"
+                bind:value={focusTaskInput}
+                placeholder="What are you focusing on?"
+                class="clean-input"
+              />
+              {#if $tasksStore.filter((t) => !t.completed).length > 0}
+                <div class="quick-tasks-row">
+                  <span class="quick-tasks-label">Select:</span>
+                  {#each $tasksStore.filter((t) => !t.completed).slice(0, 2) as t}
+                    <button class="quick-task-chip" on:click={() => (focusTaskInput = t.text)}>
+                      {t.text}
+                    </button>
+                  {/each}
+                </div>
+              {/if}
+            </div>
+          {/if}
+
+          <!-- Controls -->
+          <div class="focus-controls">
+            {#if !$focusStore.isActive}
+              <button
+                class="focus-btn-action start"
+                on:click={() => focusStore.start($focusStore.durationMinutes, focusTaskInput || $focusStore.taskName, $focusStore.mode)}
+              >
+                ▶ Start Focus
+              </button>
+            {:else if $focusStore.isPaused}
+              <button class="focus-btn-action resume" on:click={() => focusStore.resume()}>
+                ▶ Resume
+              </button>
+              <button class="focus-btn-action stop" on:click={() => focusStore.stop()}>
+                ⏹ Stop
+              </button>
+            {:else}
+              <button class="focus-btn-action pause" on:click={() => focusStore.pause()}>
+                ⏸ Pause
+              </button>
+              <button class="focus-btn-action skip" on:click={() => focusStore.skip()} title="Finish / Skip">
+                ⏭ Skip
+              </button>
+            {/if}
+          </div>
+
+          <!-- Stats footer -->
+          <div class="focus-stats-row">
+            <div class="stat-pill">
+              <span class="stat-icon">🍅</span>
+              <span><strong>{$focusStore.completedPomodoros}</strong> today</span>
+            </div>
+            <div class="stat-pill">
+              <span class="stat-icon">⏱️</span>
+              <span><strong>{$focusStore.totalFocusMinutesToday}</strong>m focused</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+    <!-- TAB: WARDROBE & GAMIFICATION -->
+    {:else if activeTab === 'wardrobe'}
+      <div class="tab-pane wardrobe-pane">
+        <!-- Player Level & Coin Card -->
+        <div class="level-card">
+          <div class="level-card-top">
+            <div class="level-title-group">
+              <span class="level-pill">LVL {$gamificationStore.level}</span>
+              <span class="level-title-text">{$gamificationStore.levelTitle}</span>
+            </div>
+            <div class="coins-badge" title="Mochi Coins earned by completing tasks & focus">
+              <span class="coin-icon">🪙</span>
+              <span class="coin-count">{$gamificationStore.coins}</span>
+            </div>
+          </div>
+
+          <!-- EXP Bar -->
+          <div class="exp-bar-wrapper">
+            <div
+              class="exp-bar-fill"
+              style="width: {Math.min(100, Math.round(($gamificationStore.currentLevelExp / Math.max(1, $gamificationStore.nextLevelExp)) * 100))}%"
+            ></div>
+          </div>
+          <div class="exp-labels">
+            <span>EXP</span>
+            <span>{$gamificationStore.currentLevelExp} / {$gamificationStore.nextLevelExp}</span>
+          </div>
+
+          <div class="streak-row">
+            <span>🔥 <strong>{$gamificationStore.streakDays} Day</strong> Streak!</span>
+            {#if $gamificationStore.recentGain}
+              <span class="recent-gain">+{$gamificationStore.recentGain.amount} EXP ({$gamificationStore.recentGain.reason})</span>
+            {/if}
+          </div>
+        </div>
+
+        <!-- Companion Character Switcher -->
+        <div class="accessories-section-header" style="margin-top: 6px;">
+          <span class="section-title">🎭 Companion Character</span>
+          <span class="section-subtitle">Choose your companion: 3D VRM models, Anime Girl, or Mochi!</span>
+        </div>
+        <div style="margin-bottom: 12px;">
+          <AvatarPicker />
+        </div>
+
+        <!-- 3D Accessories Catalog -->
+        <div class="accessories-section-header">
+          <span class="section-title">✨ 3D Companion Accessories</span>
+          <span class="section-subtitle">Real-time attachments for Mina 3D & Qiqi 3D</span>
+        </div>
+
+        <div class="accessories-grid">
+          {#each COSMETICS_CATALOG as item (item.id)}
+            {@const isUnlocked = $gamificationStore.unlockedCosmetics.includes(item.id)}
+            {@const isEquipped = $gamificationStore.equippedCosmetics.includes(item.id)}
+            <div class="accessory-card" class:equipped={isEquipped} class:locked={!isUnlocked}>
+              <div class="accessory-icon-wrap">
+                <span class="accessory-icon">{item.icon}</span>
+                {#if isEquipped}
+                  <span class="equipped-tag">ON</span>
+                {/if}
+              </div>
+
+              <div class="accessory-info">
+                <div class="accessory-name-row">
+                  <span class="accessory-name">{item.name}</span>
+                  {#if !isUnlocked}
+                    <span class="accessory-price">🪙 {item.cost}</span>
+                  {/if}
+                </div>
+                <p class="accessory-desc">{item.description}</p>
+              </div>
+
+              <div class="accessory-action">
+                {#if isUnlocked}
+                  <button
+                    type="button"
+                    class="cosmetic-btn"
+                    class:equipped-btn={isEquipped}
+                    on:click={() => gamificationStore.toggleEquipCosmetic(item.id)}
+                  >
+                    {isEquipped ? '✓ Worn' : 'Equip'}
+                  </button>
+                {:else}
+                  <button
+                    type="button"
+                    class="cosmetic-btn unlock-btn"
+                    disabled={$gamificationStore.coins < item.cost}
+                    on:click={() => gamificationStore.buyCosmetic(item.id)}
+                  >
+                    {$gamificationStore.coins >= item.cost ? 'Unlock' : 'Need Coins'}
+                  </button>
+                {/if}
+              </div>
+            </div>
+          {/each}
         </div>
       </div>
 
@@ -796,10 +1020,7 @@
       <div class="tab-pane settings-pane">
         <div class="setting-group">
           <span class="setting-label">Companion Character</span>
-          <AvatarPicker
-            value={$profileStore.avatar}
-            on:change={(e) => profileStore.updateProfile({ avatar: e.detail })}
-          />
+          <AvatarPicker />
         </div>
 
         <div class="setting-group">
@@ -810,6 +1031,17 @@
         <div class="setting-group">
           <label for="userNameInput" class="setting-label">Your Name</label>
           <input id="userNameInput" type="text" bind:value={editUserName} class="setting-input" />
+        </div>
+
+        <div class="setting-group">
+          <label for="userCityInput" class="setting-label">Your City (for Weather & Morning Briefing)</label>
+          <input
+            id="userCityInput"
+            type="text"
+            bind:value={editUserCity}
+            placeholder="e.g. Jakarta, Bogor, Tokyo, San Francisco"
+            class="setting-input"
+          />
         </div>
 
         <div class="setting-group">
@@ -1057,9 +1289,10 @@
           <div class="sub-field" style="margin-bottom: 6px;">
             <label for="searchEngineSelect" class="sub-label">Default Search Engine</label>
             <select id="searchEngineSelect" bind:value={editDefaultSearchEngine} class="setting-input compact-input">
-              <option value="auto">Auto (Bing Web Scraper + Live Weather + Wikipedia)</option>
-              <option value="bing">Bing (Global Web Search, Zero API Key Needed)</option>
-              <option value="wikipedia">Wikipedia (Encyclopedia & Fast Summaries)</option>
+              <option value="auto">Auto (Live News + Places + Wikipedia Full-Text)</option>
+              <option value="news">Google News (Live Global & Local Headlines, Releases)</option>
+              <option value="wikipedia">Wikipedia (Full-Text Knowledge Base)</option>
+              <option value="bing">Bing Search (Web Scraper)</option>
             </select>
           </div>
 
@@ -2066,5 +2299,480 @@
     white-space: pre-wrap;
     word-break: break-word;
     color: #475569;
+  }
+
+  /* Wardrobe & Gamification styles */
+  .wardrobe-pane {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .level-card {
+    background: linear-gradient(135deg, #fdf2f8 0%, #fff1f2 100%);
+    border: 1px solid #fbcfe8;
+    border-radius: 16px;
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    box-shadow: 0 2px 8px rgba(244, 114, 182, 0.08);
+  }
+
+  .level-card-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+
+  .level-title-group {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .level-pill {
+    background: #ec4899;
+    color: white;
+    font-size: 10px;
+    font-weight: 800;
+    padding: 2px 6px;
+    border-radius: 999px;
+    letter-spacing: 0.3px;
+  }
+
+  .level-title-text {
+    font-size: 12.5px;
+    font-weight: 700;
+    color: #831843;
+  }
+
+  .coins-badge {
+    display: flex;
+    align-items: center;
+    gap: 3px;
+    background: #fffbeb;
+    border: 1px solid #fef3c7;
+    padding: 3px 8px;
+    border-radius: 999px;
+  }
+
+  .coin-icon {
+    font-size: 13px;
+  }
+
+  .coin-count {
+    font-size: 12px;
+    font-weight: 800;
+    color: #b45309;
+  }
+
+  .exp-bar-wrapper {
+    height: 6px;
+    background: rgba(244, 114, 182, 0.2);
+    border-radius: 999px;
+    overflow: hidden;
+    margin-top: 2px;
+  }
+
+  .exp-bar-fill {
+    height: 100%;
+    background: linear-gradient(90deg, #ec4899, #f43f5e);
+    border-radius: 999px;
+    transition: width 0.3s ease;
+  }
+
+  .exp-labels {
+    display: flex;
+    justify-content: space-between;
+    font-size: 9.5px;
+    color: #9d174d;
+    font-weight: 600;
+  }
+
+  .streak-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-size: 10.5px;
+    color: #9f1239;
+    padding-top: 4px;
+    border-top: 1px dashed rgba(244, 114, 182, 0.3);
+  }
+
+  .recent-gain {
+    font-size: 9.5px;
+    color: #059669;
+    font-weight: 700;
+  }
+
+  .accessories-section-header {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    margin-top: 4px;
+  }
+
+  .accessories-section-header .section-title {
+    font-size: 12px;
+    font-weight: 700;
+    color: #334155;
+  }
+
+  .accessories-section-header .section-subtitle {
+    font-size: 10px;
+    color: #94a3b8;
+  }
+
+  .accessories-grid {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .accessory-card {
+    background: #ffffff;
+    border: 1px solid #f1f5f9;
+    border-radius: 12px;
+    padding: 8px 10px;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    transition: all 0.15s ease;
+  }
+
+  .accessory-card.equipped {
+    border-color: #f472b6;
+    background: #fff5f9;
+  }
+
+  .accessory-card.locked {
+    opacity: 0.85;
+  }
+
+  .accessory-icon-wrap {
+    position: relative;
+    width: 38px;
+    height: 38px;
+    background: #f8fafc;
+    border-radius: 10px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .accessory-icon {
+    font-size: 20px;
+  }
+
+  .equipped-tag {
+    position: absolute;
+    bottom: -2px;
+    right: -2px;
+    background: #ec4899;
+    color: white;
+    font-size: 7.5px;
+    font-weight: 800;
+    padding: 1px 3px;
+    border-radius: 4px;
+  }
+
+  .accessory-info {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .accessory-name-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .accessory-name {
+    font-size: 11.5px;
+    font-weight: 700;
+    color: #1e293b;
+  }
+
+  .accessory-price {
+    font-size: 10px;
+    font-weight: 700;
+    color: #d97706;
+  }
+
+  .accessory-desc {
+    font-size: 10px;
+    color: #64748b;
+    margin: 1px 0 0 0;
+    line-height: 1.25;
+  }
+
+  .cosmetic-btn {
+    border: 1px solid #cbd5e1;
+    background: #f8fafc;
+    color: #475569;
+    font-size: 10.5px;
+    font-weight: 700;
+    padding: 5px 9px;
+    border-radius: 8px;
+    cursor: pointer;
+    transition: all 0.15s ease;
+    white-space: nowrap;
+    font-family: inherit;
+  }
+
+  .cosmetic-btn:hover:not(:disabled) {
+    background: #f1f5f9;
+  }
+
+  .cosmetic-btn.equipped-btn {
+    background: #fdf2f8;
+    color: #db2777;
+    border-color: #fbcfe8;
+  }
+
+  .cosmetic-btn.unlock-btn {
+    background: #fef3c7;
+    color: #b45309;
+    border-color: #fde68a;
+  }
+
+  .cosmetic-btn:disabled {
+    opacity: 0.5;
+    cursor: default;
+  }
+
+  /* Focus / Pomodoro styles */
+  .focus-pane {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 12px;
+  }
+
+  .focus-card {
+    width: 100%;
+    background: #ffffff;
+    border: 1px solid #fee2e2;
+    border-radius: 18px;
+    padding: 16px 14px 14px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 12px;
+    box-shadow: 0 4px 14px rgba(239, 68, 68, 0.06);
+  }
+
+  .focus-mode-badge {
+    font-size: 10px;
+    font-weight: 800;
+    letter-spacing: 0.8px;
+    color: #dc2626;
+    background: #fee2e2;
+    padding: 3px 10px;
+    border-radius: 999px;
+  }
+
+  .focus-mode-badge.break {
+    color: #059669;
+    background: #d1fae5;
+  }
+
+  .focus-timer-display {
+    font-size: 44px;
+    font-weight: 900;
+    font-variant-numeric: tabular-nums;
+    color: #1e293b;
+    line-height: 1;
+    letter-spacing: -1px;
+    margin: 4px 0;
+    transition: opacity 0.2s ease;
+  }
+
+  .focus-timer-display.paused {
+    opacity: 0.45;
+  }
+
+  .focus-current-task {
+    font-size: 11.5px;
+    color: #475569;
+    background: #f8fafc;
+    border: 1px solid #e2e8f0;
+    padding: 4px 10px;
+    border-radius: 8px;
+    max-width: 90%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .focus-task-label {
+    font-weight: 700;
+    color: #94a3b8;
+    margin-right: 4px;
+  }
+
+  .focus-task-name {
+    font-weight: 600;
+  }
+
+  .duration-presets {
+    display: flex;
+    gap: 6px;
+    width: 100%;
+    justify-content: center;
+  }
+
+  .preset-pill {
+    background: #f1f5f9;
+    border: 1px solid #e2e8f0;
+    color: #475569;
+    font-size: 11px;
+    font-weight: 700;
+    padding: 5px 9px;
+    border-radius: 8px;
+    cursor: pointer;
+    transition: all 0.15s ease;
+    font-family: inherit;
+  }
+
+  .preset-pill:hover {
+    background: #e2e8f0;
+  }
+
+  .preset-pill.active {
+    background: #ef4444;
+    color: #ffffff;
+    border-color: #dc2626;
+  }
+
+  .focus-input-group {
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .quick-tasks-row {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    overflow-x: auto;
+    width: 100%;
+  }
+
+  .quick-tasks-label {
+    font-size: 10px;
+    color: #94a3b8;
+    white-space: nowrap;
+  }
+
+  .quick-task-chip {
+    font-size: 10px;
+    background: #f8fafc;
+    border: 1px solid #e2e8f0;
+    color: #64748b;
+    border-radius: 6px;
+    padding: 2px 6px;
+    cursor: pointer;
+    white-space: nowrap;
+    max-width: 120px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .quick-task-chip:hover {
+    background: #fee2e2;
+    color: #dc2626;
+  }
+
+  .focus-controls {
+    display: flex;
+    gap: 8px;
+    width: 100%;
+  }
+
+  .focus-btn-action {
+    flex: 1;
+    padding: 10px;
+    border-radius: 12px;
+    font-size: 12px;
+    font-weight: 800;
+    border: none;
+    cursor: pointer;
+    transition: all 0.15s ease;
+    font-family: inherit;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+  }
+
+  .focus-btn-action.start,
+  .focus-btn-action.resume {
+    background: linear-gradient(135deg, #ef4444, #f87171);
+    color: white;
+    box-shadow: 0 4px 12px rgba(239, 68, 68, 0.3);
+  }
+
+  .focus-btn-action.pause {
+    background: #fef3c7;
+    color: #b45309;
+    border: 1px solid #fde68a;
+  }
+
+  .focus-btn-action.stop {
+    background: #f1f5f9;
+    color: #64748b;
+    border: 1px solid #e2e8f0;
+  }
+
+  .focus-btn-action.skip {
+    background: #ecfdf5;
+    color: #047857;
+    border: 1px solid #a7f3d0;
+  }
+
+  .focus-btn-action:hover {
+    transform: translateY(-1px);
+  }
+
+  .focus-stats-row {
+    display: flex;
+    gap: 12px;
+    width: 100%;
+    justify-content: space-around;
+    padding-top: 8px;
+    border-top: 1px dashed #f1f5f9;
+  }
+
+  .stat-pill {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 11px;
+    color: #64748b;
+  }
+
+  .stat-icon {
+    font-size: 13px;
+  }
+
+  .briefing-pill-btn {
+    background: #fff7ed;
+    color: #c2410c;
+    border: 1px solid #fed7aa;
+    font-size: 10.5px;
+    font-weight: 700;
+    padding: 2px 8px;
+    border-radius: 8px;
+    cursor: pointer;
+    transition: all 0.15s ease;
+  }
+
+  .briefing-pill-btn:hover {
+    background: #ffedd5;
+    transform: translateY(-1px);
   }
 </style>

@@ -1,7 +1,7 @@
 import { writable, get } from 'svelte/store';
 
 /** Which companion character is rendered on the desktop. */
-export type AvatarType = 'mochi' | 'anime' | 'vrm';
+export type AvatarType = 'mochi' | 'anime' | 'vrm' | 'qiqi';
 export type ModelMode = 'local' | 'api';
 export type ApiPreset = 'openai' | 'groq' | 'openrouter' | 'custom';
 
@@ -14,6 +14,7 @@ export interface UserProfile {
   remindersEnabled: boolean;
   theme: 'cozy' | 'matcha' | 'sakura';
   avatar: AvatarType;
+  userCity: string;
   // Speech & LLM Brain Model Configuration:
   modelMode: ModelMode;
   localUrl: string;
@@ -24,7 +25,7 @@ export interface UserProfile {
   apiModel: string;
   // Internet Access & Web Search:
   webSearchEnabled: boolean;
-  defaultSearchEngine: 'auto' | 'bing' | 'wikipedia';
+  defaultSearchEngine: 'auto' | 'news' | 'wikipedia' | 'bing';
   tavilyApiKey: string;
   // Voice Listening & Wake-word:
   wakeWordEnabled: boolean;
@@ -42,6 +43,7 @@ const defaultProfile: UserProfile = {
   remindersEnabled: true,
   theme: 'cozy',
   avatar: 'mochi',
+  userCity: '',
   modelMode: 'local',
   localUrl: 'http://localhost:1234/v1',
   localModel: 'lfm3-audio-2b',

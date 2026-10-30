@@ -141,21 +141,45 @@ def transcribe_float32_pcm(raw: bytes, sample_rate: int = 16000, pet_name: str =
     model = _get_whisper()
     if model is None or not raw:
         return ""
-    audio = np.frombuffer(raw, dtype=np.float32)
-    if audio.size < sample_rate * 0.40:  # < 400ms, too short to be a real utterance
+    audio = np.frombuffer(raw, dtype=np.float32).copy()
+    duration_sec = audio.size / float(sample_rate)
+    if duration_sec < 0.25:  # < 250ms, too short to be a real utterance
         return ""
+
+    # Sanitize NaNs/Infs and gently normalize quiet desk-distance speech
+    if not np.all(np.isfinite(audio)):
+        audio = np.nan_to_num(audio, nan=0.0, posinf=0.0, neginf=0.0)
+    peak = float(np.max(np.abs(audio))) if audio.size else 0.0
+    rms = float(np.sqrt(np.mean(audio * audio))) if audio.size else 0.0
+    if peak < 0.005 or rms < 0.0015:
+        print(f"[Mochi Server] Audio too quiet (dur={duration_sec:.2f}s, peak={peak:.4f}, rms={rms:.4f}), skipping.")
+        return ""
+    if peak < 0.35:
+        gain = min(0.75 / peak, 12.0)
+        audio = np.clip(audio * gain, -1.0, 1.0)
+
+    # Bias recognition toward the companion's names ("Mochi", "Matcha", and custom pet_name)
+    companion_names = {pet_name.strip()} if pet_name and pet_name.strip() else set()
+    companion_names.add("Mochi")
+    companion_names.add("Matcha")
+    names_str = ", ".join(sorted(companion_names))
+    initial_prompt = f"Hey Matcha! Hey Mochi! Talking to {names_str}."
+
+    # Short clips (< 4s) are already speech-segmented by client VAD; running a second
+    # aggressive VAD filter inside faster-whisper can clip short wake phrases ("Hey Matcha").
+    use_vad_filter = duration_sec >= 4.0
     segments, _info = model.transcribe(
         audio,
         language="en",
-        beam_size=1,
-        vad_filter=True,
+        beam_size=3,
+        vad_filter=use_vad_filter,
         condition_on_previous_text=False,
-        # Bias recognition toward the companion's name ("Matcha" not "Macha")
-        initial_prompt=f"Hey {pet_name}! Talking to my companion {pet_name}." if pet_name else None,
+        initial_prompt=initial_prompt,
     )
-    parts = [s.text.strip() for s in segments if getattr(s, "no_speech_prob", 0.0) < 0.50]
+    parts = [s.text.strip() for s in segments if getattr(s, "no_speech_prob", 0.0) < 0.65]
     text = " ".join(p for p in parts if p).strip()
-    if text.lower().strip(" .!?") in _WHISPER_JUNK:
+    print(f"[Mochi Server] Audio {duration_sec:.2f}s (peak={peak:.3f}, rms={rms:.3f}) -> raw STT: \"{text}\"")
+    if text.lower().strip(" .!?,") in _WHISPER_JUNK:
         return ""
     return text
 
@@ -450,7 +474,7 @@ async def handle_client_ws(ws: WebSocket):
 
                         if not reply_text:
                             lower = user_utterance.lower()
-                            if any(g in lower for g in ["hey", "hi", "hello", pet_name.lower()]):
+                            if any(g in lower for g in ["hey", "hi", "hello", "mochi", "matcha", pet_name.lower()]):
                                 reply_text = f"Hi {target_user}! I'm {pet_name}, so happy to hear you! 🍡"
                                 pet_mood = "excited"
                             else:
@@ -648,6 +672,20 @@ def decode_bing_url_py(raw_url: str) -> str:
         pass
     return raw_url
 
+def is_result_relevant_py(query: str, title: str, snippet: str) -> bool:
+    q_lower = query.lower()
+    text = f"{title} {snippet}".lower()
+    stop_words = {
+        "the", "a", "an", "is", "are", "was", "were", "in", "on", "at", "for", "to", "of",
+        "and", "or", "from", "with", "by", "what", "where", "who", "when", "how", "find",
+        "search", "me", "some", "can", "you", "please", "help", "about", "di", "yang",
+        "dan", "ke", "dari", "ini", "itu", "ada", "untuk", "pada", "adalah"
+    }
+    tokens = [t for t in re.split(r'[^a-zA-Z0-9]+', q_lower) if len(t) >= 3 and t not in stop_words]
+    if not tokens:
+        return True
+    return any(t in text for t in tokens)
+
 def search_bing_py(query: str, max_results: int = 5) -> List[Dict[str, str]]:
     results = []
     try:
@@ -660,7 +698,7 @@ def search_bing_py(query: str, max_results: int = 5) -> List[Dict[str, str]]:
                 "Accept-Language": "en-US,en;q=0.9",
             },
         )
-        with urllib.request.urlopen(req, timeout=10.0) as resp:
+        with urllib.request.urlopen(req, timeout=8.0) as resp:
             content = resp.read().decode("utf-8", errors="ignore")
             items = re.findall(r'<li class="b_algo"[^>]*>(.*?)</li>', content, re.DOTALL)
             for item in items:
@@ -673,7 +711,7 @@ def search_bing_py(query: str, max_results: int = 5) -> List[Dict[str, str]]:
                     clean_link = decode_bing_url_py(raw_href)
                     clean_title = html_lib.unescape(re.sub(r'<[^>]+>', '', tm.group(2))).strip()
                     clean_snippet = html_lib.unescape(re.sub(r'<[^>]+>', '', sm.group(1))).strip() if sm else ""
-                    if clean_title:
+                    if clean_title and is_result_relevant_py(query, clean_title, clean_snippet):
                         results.append({
                             "title": clean_title,
                             "url": clean_link,
@@ -681,6 +719,79 @@ def search_bing_py(query: str, max_results: int = 5) -> List[Dict[str, str]]:
                         })
     except Exception as e:
         print(f"[Mochi Server] Bing search error: {e}")
+    return results
+
+def search_google_news_py(query: str, max_results: int = 5) -> List[Dict[str, str]]:
+    results = []
+    seen = set()
+    clean_q = re.sub(r'^(?:find|search|look up|show me|tell me|can you find)\s+', '', query, flags=re.IGNORECASE).strip()
+
+    queries_to_try = [clean_q]
+    alt = re.sub(r'\b(fancy|best|top|recommended|good)\b', '', clean_q, flags=re.IGNORECASE).strip()
+    alt = re.sub(r'\s+', ' ', alt)
+    if alt and alt.lower() != clean_q.lower():
+        queries_to_try.append(alt)
+
+    for q_try in queries_to_try:
+        for hl, gl, ceid in [("en-US", "US", "US:en"), ("id", "ID", "ID:id")]:
+            url = f"https://news.google.com/rss/search?q={urllib.parse.quote(q_try)}&hl={hl}&gl={gl}&ceid={ceid}"
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+                with urllib.request.urlopen(req, timeout=5.0) as resp:
+                    data = resp.read()
+                    import xml.etree.ElementTree as ET
+                    root = ET.fromstring(data)
+                    for it in root.findall('.//item'):
+                        title = (it.find('title').text or '').strip() if it.find('title') is not None else ''
+                        link = (it.find('link').text or '').strip() if it.find('link') is not None else ''
+                        pubDate = (it.find('pubDate').text or '').strip() if it.find('pubDate') is not None else ''
+                        desc = (it.find('description').text or '').strip() if it.find('description') is not None else ''
+                        desc_clean = re.sub(r'<[^>]+>', '', html_lib.unescape(desc)).strip()
+                        desc_clean = re.sub(r'\s+', ' ', desc_clean)
+                        if title and title not in seen:
+                            seen.add(title)
+                            snip = f"{desc_clean} ({pubDate})" if pubDate else desc_clean
+                            results.append({
+                                "title": title,
+                                "url": link,
+                                "snippet": snip[:250],
+                            })
+                        if len(results) >= max_results:
+                            break
+            except Exception:
+                pass
+            if len(results) >= max_results:
+                break
+        if len(results) >= max_results:
+            break
+    return results
+
+def search_osm_places_py(query: str, max_results: int = 5) -> List[Dict[str, str]]:
+    clean = re.sub(r'^(?:find|search|recommend|look up)\s+', '', query, flags=re.IGNORECASE).strip()
+    clean = re.sub(r'\b(fancy|best|top|fine dining)\b', '', clean, flags=re.IGNORECASE).strip()
+    clean = re.sub(r'\s+', ' ', clean)
+    if not clean:
+        return []
+    url = f"https://nominatim.openstreetmap.org/search?q={urllib.parse.quote(clean)}&format=json&limit={max_results}"
+    results = []
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "MochiDesktopCompanion/1.0"})
+        with urllib.request.urlopen(req, timeout=5.0) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            for item in data:
+                name = item.get("display_name", "")
+                t = item.get("type", "place")
+                lat = item.get("lat", "")
+                lon = item.get("lon", "")
+                results.append({
+                    "title": f"{item.get('name') or clean.title()} ({t})",
+                    "url": f"https://www.openstreetmap.org/?mlat={lat}&mlon={lon}",
+                    "snippet": f"Venue/Location: {name}",
+                })
+                if len(results) >= max_results:
+                    break
+    except Exception:
+        pass
     return results
 
 def check_weather_py(city: str) -> Optional[Dict[str, str]]:
@@ -707,22 +818,45 @@ def search_wikipedia_py(query: str, max_results: int = 5) -> List[Dict[str, str]
     results = []
     try:
         encoded = urllib.parse.quote(query.strip())
-        url = f"https://en.wikipedia.org/w/api.php?action=opensearch&search={encoded}&limit={max_results}&namespace=0&format=json"
+        # First try full-text search
+        url = f"https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch={encoded}&utf8=&format=json&srlimit={max_results}"
         req = urllib.request.Request(url, headers={"User-Agent": "MochiCompanion/1.0"})
         with urllib.request.urlopen(req, timeout=6.0) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="ignore"))
-            if isinstance(data, list) and len(data) >= 4:
-                titles = data[1] or []
-                snippets = data[2] or []
-                links = data[3] or []
-                for i in range(min(len(titles), len(links))):
+            hits = data.get("query", {}).get("search", [])
+            for hit in hits:
+                title = hit.get("title", "")
+                snippet_raw = hit.get("snippet", "")
+                snip = html_lib.unescape(re.sub(r'<[^>]+>', '', snippet_raw)).strip()
+                if title:
+                    wiki_url = f"https://en.wikipedia.org/wiki/{urllib.parse.quote(title.replace(' ', '_'))}"
                     results.append({
-                        "title": titles[i],
-                        "url": links[i],
-                        "snippet": snippets[i] if i < len(snippets) else "",
+                        "title": title,
+                        "url": wiki_url,
+                        "snippet": snip,
                     })
     except Exception:
         pass
+
+    if not results:
+        try:
+            encoded = urllib.parse.quote(query.strip())
+            url = f"https://en.wikipedia.org/w/api.php?action=opensearch&search={encoded}&limit={max_results}&namespace=0&format=json"
+            req = urllib.request.Request(url, headers={"User-Agent": "MochiCompanion/1.0"})
+            with urllib.request.urlopen(req, timeout=6.0) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                if isinstance(data, list) and len(data) >= 4:
+                    titles = data[1] or []
+                    snippets = data[2] or []
+                    links = data[3] or []
+                    for i in range(min(len(titles), len(links))):
+                        results.append({
+                            "title": titles[i],
+                            "url": links[i],
+                            "snippet": snippets[i] if i < len(snippets) else "",
+                        })
+        except Exception:
+            pass
     return results
 
 def fetch_web_page_py(url: str, max_chars: int = 3500) -> Dict[str, Any]:
@@ -773,16 +907,45 @@ async def api_web_search(payload: dict):
         return {"query": "", "results": [], "source": "none"}
 
     lower = query.lower()
-    if lower.startswith("weather in ") or lower.startswith("weather "):
-        city = query.replace("weather in ", "").replace("weather ", "").strip()
+    if lower.startswith("weather in ") or lower.startswith("weather ") or lower.startswith("cuaca di ") or lower.startswith("cuaca "):
+        city = query.replace("weather in ", "").replace("weather ", "").replace("cuaca di ", "").replace("cuaca ", "").strip()
         w = check_weather_py(city)
         if w:
             return {"query": query, "results": [w], "source": "weather"}
 
+    # 1. News / latest / releases / cars / updates
+    is_news = any(k in lower for k in [
+        "latest", "news", "released", "release", "launch", "launched", "today", "yesterday",
+        "update", "berita", "terbaru", "rilis", "mobil", "car", "honda", "toyota", "presiden"
+    ])
+    if is_news:
+        news = search_google_news_py(query, max_results)
+        if news:
+            return {"query": query, "results": news, "source": "google_news"}
+
+    # 2. Dining / places / venues
+    is_places = any(k in lower for k in [
+        "restaurant", "resto", "makan", "cafe", "kafe", "food", "hotel", "wisata",
+        "kuliner", "dining", "place", "tempat", "bogor", "jakarta", "bandung", "bali"
+    ])
+    if is_places:
+        news_places = search_google_news_py(query, max_results)
+        osm_places = search_osm_places_py(query, max_results)
+        combined = (news_places + osm_places)[:max_results]
+        if combined:
+            return {"query": query, "results": combined, "source": "places_and_news"}
+
+    # 3. Google News general
+    news = search_google_news_py(query, max_results)
+    if news:
+        return {"query": query, "results": news, "source": "google_news"}
+
+    # 4. Bing with relevance verification
     results = search_bing_py(query, max_results)
     if results:
         return {"query": query, "results": results, "source": "bing"}
 
+    # 5. Wikipedia full-text fallback
     wiki = search_wikipedia_py(query, max_results)
     return {"query": query, "results": wiki, "source": "wikipedia"}
 

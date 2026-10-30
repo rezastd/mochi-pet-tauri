@@ -9,6 +9,7 @@ Lives in your menu bar / system tray, pops up when you're idle, listens with Sil
 ## ✨ Features
 
 ### 🐾 Desktop Pet & Tamagotchi
+- **Avatar Characters**: Choose between 2D Squishy Dumpling (Mochi), 2.5D layered Anime Girl, and **Full 3D VRM 1.0 Models** (**Mina 3D** & **Qiqi 3D**) with procedural cursor gaze tracking, viseme lip-sync, and spring-bone physics.
 - **System Tray Summon**: Lives in macOS menu bar / Windows system tray. Click icon or menu to pop Mochi anywhere.
 - **Global Hotkey (`Cmd+Shift+P` / `Ctrl+Shift+P`)**: Summons Mochi instantly even when deep in code.
 - **Idle Auto-Pop (120s)**: Monitors mouse activity. After 120s idle, Mochi fades in with an affection boost (`+affection`) to check in on you.
@@ -17,6 +18,24 @@ Lives in your menu bar / system tray, pops up when you're idle, listens with Sil
 
 ### 🤖 Personal Assistant & Voice Suite
 - **🧠 LM Studio Local LFM3 Integration**: Automatically connects to your local **LM Studio** server running `lfm3-audio-2b` at `http://localhost:1234/v1` for 100% private, local inference.
+- **📸 Screen Vision & Multimodal Analysis**:
+  - Say *"Mochi, look at my screen"* or click **📸** to capture an area or the full display.
+  - Paste any image directly from your clipboard (`Cmd+V`).
+  - Mochi inspects code snippets, compiler errors, or app designs using Vision models (OpenAI or LM Studio vision) and speaks concise, helpful solutions.
+- **🎮 Productivity RPG & Gamification (EXP & Coins)**:
+  - Level progression from *🌱 Novice Sprout* to *👑 Productivity Legend*.
+  - Earn **EXP** and **Mochi Coins (`🪙`)** by completing tasks, drinking water, stretching, and finishing focus sprints.
+  - Tracks consecutive daily productivity streaks (🔥).
+- **🎀 VRM 3D Wardrobe & Dynamic Props**:
+  - Equip or unlock cute 3D accessories: 👓 Study Glasses, 🐱 Neko Cat Ears, 👑 Gold Mini Crown, ☕ Warm Coffee Mug, 🎧 DJ Headphones, and 🌸 Sakura Hairpin.
+  - Dynamically attaches to humanoid rig bones (`head`, `rightHand`) in Three.js, following animations and procedural gaze in real time!
+- **🍅 Focus & Pomodoro Mode**:
+  - Voice-activated or 1-click focus sprints (*"Start a 25-minute focus on slides"* or click **🍅 Focus** in the drawer).
+  - Floating desktop timer pill showing live countdown and goal.
+  - Automatic work / break cycles (25m / 5m / 15m long break) with spoken cheers and affection bonuses.
+- **🌅 Morning Briefing Routine**:
+  - Say *"Good morning Mochi"* or click **🌅 Briefing** for an instant audio + visual digest: live local weather, carried-over to-do queue, daily mindful spark, and quick 1-click water logging.
+  - Automatically offers a briefing on your first computer wake-up between 5 AM and 12 PM.
 - **🌅 End-of-Work Mood Check-in**:
   - Whenever you finish work, Mochi asks: *"How's today going? How do you feel today?"*
   - Choose your mood (🌟 Great, 🍵 Calm, 😴 Tired, 😤 Stressed, 🥺 Overwhelmed) or tell Mochi by voice (*"I'm done working and feeling tired"*).

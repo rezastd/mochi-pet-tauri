@@ -304,7 +304,6 @@
     on:mouseleave={handleMouseLeave}
     role="button"
     tabindex="0"
-    title="Click to give {name} a headpat! Hunger: {Math.round(hunger)}%, Energy: {Math.round(energy)}%"
   >
     {#if isListening}
       <div class="sound-wave wave-1"></div>

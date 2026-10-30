@@ -56,12 +56,28 @@ export function createSpeechRecognizer(callbacks: {
       }
     };
 
+    let restartTimer: any = null;
+    const safeStart = () => {
+      if (!active || unavailable) return;
+      try {
+        recognizer.start();
+      } catch (e) {
+        // Retry with backoff if start failed (e.g. invalid state or window unfocused)
+        clearTimeout(restartTimer);
+        restartTimer = setTimeout(() => {
+          if (active && !unavailable) {
+            try {
+              recognizer.start();
+            } catch {}
+          }
+        }, 300);
+      }
+    };
+
     recognizer.onend = () => {
       // Auto-restart continuous listening if still active
       if (active) {
-        try {
-          recognizer.start();
-        } catch {}
+        safeStart();
       } else {
         callbacks.onListeningChange?.(false);
       }
@@ -71,19 +87,21 @@ export function createSpeechRecognizer(callbacks: {
       start: () => {
         if (active || unavailable) return;
         active = true;
-        try {
-          recognizer.start();
-        } catch (e) {
-          // might already be started
-        }
+        safeStart();
       },
       stop: () => {
         if (!active) return;
         active = false;
+        clearTimeout(restartTimer);
         try {
           recognizer.stop();
           callbacks.onListeningChange?.(false);
         } catch (e) {}
+      },
+      ensureActive: () => {
+        if (active && !unavailable) {
+          safeStart();
+        }
       },
       setMuted: (isMuted: boolean) => {
         muted = isMuted;

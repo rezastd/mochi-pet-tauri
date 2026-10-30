@@ -14,6 +14,17 @@ const realisticCache = new WeakMap<THREE.Mesh, THREE.Material | THREE.Material[]
 /** Face decals (lines, lashes, brows, highlights) look best unlit in both modes. */
 const KEEP_UNLIT = /EyeHighlight|Eyeline|Eyelash|FaceBrow/i;
 
+function safeCloneColor(c: any): THREE.Color {
+  if (c && typeof c.clone === 'function') return c.clone();
+  if (c && typeof c.r === 'number' && typeof c.g === 'number' && typeof c.b === 'number') {
+    return new THREE.Color(c.r, c.g, c.b);
+  }
+  if (Array.isArray(c) && c.length >= 3) {
+    return new THREE.Color(c[0], c[1], c[2]);
+  }
+  return new THREE.Color(1, 1, 1);
+}
+
 function toPhysical(src: AnyMat): THREE.Material {
   if (src.isOutline) {
     const hidden = new THREE.MeshBasicMaterial();
@@ -27,7 +38,7 @@ function toPhysical(src: AnyMat): THREE.Material {
     name: `${name} (PBR)`,
     map: src.map ?? null,
     normalMap: src.normalMap ?? null,
-    color: src.color ? (src.color as THREE.Color).clone() : new THREE.Color(1, 1, 1),
+    color: safeCloneColor(src.color),
     transparent: !!src.transparent,
     opacity: src.opacity ?? 1,
     alphaTest: src.alphaTest ?? 0,

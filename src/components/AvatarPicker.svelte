@@ -1,20 +1,26 @@
 <script lang="ts">
-  /** Character picker: Mochi dumpling, 2.5D anime girl, or fully 3D VRM companion. */
+  /** Character picker: Mochi dumpling, 2.5D anime girl, Mina 3D, or Qiqi 3D companion. */
   import { createEventDispatcher } from 'svelte';
-  import type { AvatarType } from '../lib/profile';
+  import { profileStore, type AvatarType } from '../lib/profile';
 
-  export let value: AvatarType = 'mochi';
+  export let value: AvatarType = $profileStore.avatar || 'mochi';
 
   const dispatch = createEventDispatcher<{ change: AvatarType }>();
 
   const OPTIONS: Array<{ id: AvatarType; label: string; desc: string }> = [
     { id: 'mochi', label: 'Mochi', desc: 'Squishy dumpling buddy' },
     { id: 'anime', label: 'Anime Girl', desc: '2.5D anime companion' },
-    { id: 'vrm', label: 'Mina 3D', desc: 'Full 3D, turns & follows you' },
+    { id: 'vrm', label: 'Mina 3D', desc: 'Full 3D, turns & follows' },
+    { id: 'qiqi', label: 'Qiqi 3D', desc: 'Adorable 3D companion' },
   ];
+
+  $: if ($profileStore.avatar && $profileStore.avatar !== value) {
+    value = $profileStore.avatar;
+  }
 
   function choose(id: AvatarType) {
     value = id;
+    profileStore.updateProfile({ avatar: id });
     dispatch('change', id);
   }
 </script>
@@ -28,6 +34,7 @@
       role="radio"
       aria-checked={value === opt.id}
       on:click={() => choose(opt.id)}
+      on:keydown={(e) => (e.key === 'Enter' || e.key === ' ') && choose(opt.id)}
     >
       <div class="thumb-wrap">
         <div class="thumb">
@@ -35,6 +42,8 @@
             <img src="/avatars/anime/idle.png" alt="Anime girl" draggable="false" />
           {:else if opt.id === 'vrm'}
             <img src="/avatars/vrm/thumbnail.jpg" alt="3D companion" draggable="false" class="vrm-thumb" />
+          {:else if opt.id === 'qiqi'}
+            <img src="/avatars/qiqi/thumbnail.png" alt="Qiqi 3D" draggable="false" class="vrm-thumb qiqi-thumb" />
           {:else}
             <svg viewBox="0 0 160 140" xmlns="http://www.w3.org/2000/svg">
               <path d="M 30,85 C 20,45 55,20 80,20 C 105,20 140,45 130,85 C 125,115 105,125 80,125 C 55,125 35,115 30,85 Z" fill="#fff5ed" stroke="#f0d5c0" stroke-width="3" />
@@ -46,7 +55,7 @@
             </svg>
           {/if}
         </div>
-        {#if opt.id === 'vrm'}
+        {#if opt.id === 'vrm' || opt.id === 'qiqi'}
           <span class="badge-3d">3D</span>
         {/if}
       </div>
@@ -59,9 +68,10 @@
 <style>
   .avatar-picker {
     display: grid;
-    grid-template-columns: repeat(3, 1fr);
+    grid-template-columns: repeat(2, 1fr);
     gap: 8px;
     width: 100%;
+    -webkit-app-region: no-drag;
   }
 
   .avatar-card {
@@ -77,6 +87,7 @@
     transition: all 0.18s ease;
     font-family: inherit;
     text-align: center;
+    -webkit-app-region: no-drag;
   }
 
   .avatar-card:hover {
@@ -120,6 +131,12 @@
     object-position: 50% 10%;
     transform: scale(1.65);
     transform-origin: 50% 22%;
+  }
+
+  .thumb img.qiqi-thumb {
+    object-position: 50% 12%;
+    transform: scale(1.4);
+    transform-origin: 50% 20%;
   }
 
   .badge-3d {

@@ -4,6 +4,8 @@ import { mood } from './mood';
 import { feedReaction, petReaction } from './reactions';
 import { speakText } from './audio';
 import { moodTrackerStore, MOOD_CONFIG, type UserMoodRating } from './moodTracker';
+import { focusStore } from './focus';
+import { gamificationStore } from './gamification';
 
 export interface AssistantNote {
   id: string;
@@ -132,11 +134,21 @@ function createTasksStore() {
       return task;
     },
     toggleTask: (id: string) => {
+      let isNowCompleted = false;
       update((list) => {
-        const next = list.map((t) => (t.id === id ? { ...t, completed: !t.completed } : t));
+        const next = list.map((t) => {
+          if (t.id === id) {
+            isNowCompleted = !t.completed;
+            return { ...t, completed: !t.completed };
+          }
+          return t;
+        });
         saveToStorage(TASKS_KEY, next);
         return next;
       });
+      if (isNowCompleted) {
+        gamificationStore.awardExpAndCoins(25, 5, 'Completed task');
+      }
       mood.addAffection(8);
       mood.setExcited();
     },
@@ -155,6 +167,7 @@ function createTasksStore() {
         return next;
       });
       if (found) {
+        gamificationStore.awardExpAndCoins(25, 5, 'Completed task');
         mood.addAffection(10);
         mood.setExcited();
       }
@@ -211,6 +224,7 @@ function createWellnessStore() {
       });
       mood.addAffection(10);
       mood.setExcited();
+      gamificationStore.awardExpAndCoins(10, 2, 'Hydration goal');
       return newCount;
     },
     logStretch: () => {
@@ -227,6 +241,7 @@ function createWellnessStore() {
       });
       mood.addAffection(10);
       mood.setHappy();
+      gamificationStore.awardExpAndCoins(15, 3, 'Posture stretch');
     },
     resetDailyWater: () => {
       update((w) => {
@@ -454,6 +469,66 @@ export function executeAssistantAction(action: string, data?: any): AssistantAct
       };
     }
 
+    case 'start_focus': {
+      const duration = Number(data?.duration || data?.minutes || 25);
+      const task = (data?.task || data?.text || '').trim();
+      focusStore.start(duration, task, 'work');
+      return {
+        action,
+        success: true,
+        message: `Starting a ${duration}-minute focus sprint${task ? ` on "${task}"` : ''}! 🍅 Let's do this!`,
+        data: { duration, task },
+      };
+    }
+
+    case 'stop_focus': {
+      focusStore.stop();
+      return {
+        action,
+        success: true,
+        message: `Focus timer stopped! Great effort, ${profile.userName}! ✨`,
+      };
+    }
+
+    case 'pause_focus': {
+      focusStore.pause();
+      return {
+        action,
+        success: true,
+        message: `Focus timer paused! Take your time. ⏸️`,
+      };
+    }
+
+    case 'resume_focus': {
+      focusStore.resume();
+      return {
+        action,
+        success: true,
+        message: `Focus timer resumed! You're back in the zone! ▶️`,
+      };
+    }
+
+    case 'morning_briefing': {
+      return {
+        action,
+        success: true,
+        message: `Preparing your morning briefing... 🌅`,
+      };
+    }
+
+    case 'capture_screen': {
+      return {
+        action,
+        success: true,
+        message: `Looking at your screen... 📸`,
+        data: {
+          interactive: data?.interactive ?? false,
+          autoAnalyze: data?.autoAnalyze ?? false,
+          prompt: data?.prompt || '',
+        },
+      };
+    }
+
     default:
       return {
         action,
@@ -473,7 +548,134 @@ export function processAssistantIntent(
   const lower = text.toLowerCase();
   const profile = profileStore.getSnapshot();
 
-  // 0. End of work wrap-up & mood check-in:
+  // 0a. Morning Briefing intent:
+  // "good morning", "morning briefing", "give me my morning briefing", "morning update", "start my day", "selamat pagi"
+  if (
+    lower.startsWith('good morning') ||
+    lower.includes('morning briefing') ||
+    lower.includes('morning update') ||
+    lower.includes('start my day') ||
+    lower.startsWith('selamat pagi') ||
+    lower === 'morning'
+  ) {
+    return {
+      handled: true,
+      actionResult: {
+        action: 'morning_briefing',
+        success: true,
+        message: `Good morning, ${profile.userName}! Preparing your morning briefing! 🌅`,
+      },
+      replyText: `Good morning, ${profile.userName}! Let me gather your morning briefing! 🌅`,
+    };
+  }
+
+  // 0b. Focus / Pomodoro intent:
+  // "start focus", "start pomodoro", "focus for 25 minutes", "focus mode", "let's focus on...", "mulai fokus"
+  if (
+    lower.includes('stop focus') ||
+    lower.includes('cancel focus') ||
+    lower.includes('stop pomodoro') ||
+    lower.includes('berhenti fokus')
+  ) {
+    const res = executeAssistantAction('stop_focus');
+    return {
+      handled: true,
+      replyText: res.message,
+      moodState: 'happy',
+      actionResult: res,
+    };
+  }
+
+  if (lower.includes('pause focus') || lower.includes('pause pomodoro')) {
+    const res = executeAssistantAction('pause_focus');
+    return {
+      handled: true,
+      replyText: res.message,
+      moodState: 'calm',
+      actionResult: res,
+    };
+  }
+
+  if (lower.includes('resume focus') || lower.includes('continue focus') || lower.includes('resume pomodoro')) {
+    const res = executeAssistantAction('resume_focus');
+    return {
+      handled: true,
+      replyText: res.message,
+      moodState: 'excited',
+      actionResult: res,
+    };
+  }
+
+  const focusMatch = text.match(
+    /(?:start\s+(?:a\s+)?(?:focus|pomodoro)(?:\s+(?:sprint|timer|session|mode))?|let's\s+focus|focus\s+mode|fokus(?:\s+selama)?)(?:\s+(?:for\s+)?(\d+)\s*(?:m|min|mins|minutes)?)?(?:\s+(?:on|about)\s+(.*))?/i
+  );
+  if (focusMatch || lower === 'focus' || lower === 'pomodoro' || lower === 'start focus') {
+    const duration = focusMatch && focusMatch[1] ? parseInt(focusMatch[1], 10) : 25;
+    const task = focusMatch && focusMatch[2] ? focusMatch[2].trim() : '';
+    const res = executeAssistantAction('start_focus', { duration, task });
+    return {
+      handled: true,
+      replyText: res.message,
+      moodState: 'excited',
+      actionResult: res,
+    };
+  }
+
+  // 0c. Screen Vision intent:
+  // "see what's on my screen", "look at my screen", "look at this error", "what's on my screen", "can you see my screen", "screenshot", "capture screen", "lihat layar"
+  const isScreenVisionQuery =
+    /\b(?:see|look|check|inspect|read|view|tell\s+me|explain)\b.*?\b(?:screen|display|desktop|error|bug|code|layar)\b/i.test(text) ||
+    /\b(?:what(?:'s|\s+is)\s+on\s+(?:my\s+)?(?:screen|display|desktop|layar))\b/i.test(text) ||
+    /\b(?:can\s+you\s+(?:see|look|view)\s+(?:what(?:'s|\s+is)\s+on\s+)?(?:my\s+)?(?:screen|display|desktop|layar))\b/i.test(text) ||
+    lower.includes('look at my screen') ||
+    lower.includes('see my screen') ||
+    lower.includes('see what is on my screen') ||
+    lower.includes("see what's on my screen") ||
+    lower.includes('check my screen') ||
+    lower.includes('capture screen') ||
+    lower.includes('take a screenshot') ||
+    lower.includes("what's on my screen") ||
+    lower.includes('what is on my screen') ||
+    lower.includes('lihat layar') ||
+    lower.includes('cek layar') ||
+    lower === 'screenshot' ||
+    lower === 'capture';
+
+  if (isScreenVisionQuery) {
+    const isInteractive = lower.includes('area') || lower.includes('selection') || lower.includes('part') || lower.includes('pilih');
+    // Determine whether this is a direct question/prompt to analyze, or just a raw screenshot trigger
+    const isPromptQuestion =
+      lower.includes("what's") ||
+      lower.includes('what is') ||
+      lower.includes('tell me') ||
+      lower.includes('explain') ||
+      lower.includes('see') ||
+      lower.includes('look') ||
+      lower.includes('check') ||
+      lower.includes('inspect') ||
+      lower.includes('read') ||
+      lower.includes('error') ||
+      lower.includes('bug');
+
+    return {
+      handled: true,
+      actionResult: {
+        action: 'capture_screen',
+        success: true,
+        message: `Taking a screenshot to inspect your screen... 📸`,
+        data: {
+          interactive: isInteractive,
+          autoAnalyze: isPromptQuestion,
+          prompt: text,
+        },
+      },
+      replyText: isPromptQuestion
+        ? `Looking at your screen right now, ${profile.userName}! 📸`
+        : `Taking a screenshot, ${profile.userName}! 📸`,
+    };
+  }
+
+  // 0d. End of work wrap-up & mood check-in:
   // "I'm done working", "wrapping up", "stop working", "log my mood"
   if (
     lower.includes('done working') ||
@@ -803,6 +1005,59 @@ export function processAssistantIntent(
         },
       };
     }
+  }
+
+  // News & Latest Headlines:
+  // "latest news", "breaking news", "today's news", "tell me the news", "berita hari ini", "berita terkini", "kabar terbaru"
+  const newsMatch = text.match(
+    /^(?:tell\s+me\s+(?:about\s+)?(?:the\s+)?|what(?:'s|\s+is)\s+(?:the\s+)?|any\s+|show\s+me\s+)?(?:latest\s+news|breaking\s+news|today's\s+news|daily\s+news|world\s+news|local\s+news|news\s+today|berita\s+terkini|berita\s+terbaru|berita\s+hari\s+ini|kabar\s+terbaru)(?:\s+(?:in|about|dari|tentang)\s+(.*))?$/i
+  );
+  if (newsMatch) {
+    const topic = newsMatch[1] ? newsMatch[1].trim() : '';
+    const q = topic ? `latest news about ${topic}` : text;
+    return {
+      handled: true,
+      actionResult: {
+        action: 'web_search',
+        success: true,
+        message: `Gathering the latest news for you... 📰🌐`,
+        data: { query: q },
+      },
+    };
+  }
+
+  // Dining & Restaurant queries without explicit "find/recommend":
+  // "fancy restaurant", "fancy restaurant in bogor", "fine dining in jakarta", "romantic dinner in bogor", "tempat makan enak"
+  const diningMatch = text.match(
+    /\b(?:fancy\s+restaurant|fine\s+dining|romantic\s+dinner|romantic\s+restaurant|good\s+restaurants?|best\s+restaurants?|restoran\s+mewah|tempat\s+makan|tempat\s+dinner|kuliner\s+enak)\b/i
+  );
+  if (diningMatch) {
+    return {
+      handled: true,
+      actionResult: {
+        action: 'web_search',
+        success: true,
+        message: `Searching dining recommendations for "${text}"... 🍽️🌐`,
+        data: { query: text },
+      },
+    };
+  }
+
+  // Product, Car, & Release queries:
+  // "latest car from honda...", "new car released in...", "mobil honda terbaru...", "mobil baru yang rilis..."
+  const releaseMatch = text.match(
+    /\b(?:latest\s+car|new\s+car|car\s+released|released\s+in|mobil\s+terbaru|mobil\s+baru|rilis\s+di|baru\s+rilis)\b/i
+  );
+  if (releaseMatch) {
+    return {
+      handled: true,
+      actionResult: {
+        action: 'web_search',
+        success: true,
+        message: `Looking up latest releases for "${text}"... 🚗🌐`,
+        data: { query: text },
+      },
+    };
   }
 
   // Indonesian location search: "restoran di bogor", "tempat makan di bogor", "kafe di bogor", "hotel di bandung"

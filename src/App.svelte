@@ -7,6 +7,7 @@
   import OnboardingModal from './components/OnboardingModal.svelte';
   import AssistantDrawer from './components/AssistantDrawer.svelte';
   import MoodCheckinModal from './components/MoodCheckinModal.svelte';
+  import MorningBriefingModal from './components/MorningBriefingModal.svelte';
   import { mood } from './lib/mood';
   import { get } from 'svelte/store';
   import { feedReaction, petReaction } from './lib/reactions';
@@ -16,6 +17,8 @@
     processAssistantIntent,
     executeAssistantAction,
   } from './lib/assistant';
+  import { focusStore } from './lib/focus';
+  import { fetchMorningBriefing, shouldOfferMorningBriefing, type MorningBriefingData } from './lib/morningBriefing';
   import { createVAD, type VADController } from './lib/vad';
   import { createSpeechRecognizer } from './lib/speechRecognition';
   import { audioPlayer, isSpeaking, speakText, stopSpeech, companionVoiceName } from './lib/audio';
@@ -23,8 +26,10 @@
     fixSelfAddressing,
     safeUserName,
     queryLMStudioBackend,
+    queryVisionBackend,
     checkLMStudioStatus,
   } from './lib/lmStudio';
+  import { gamificationStore } from './lib/gamification';
   import {
     searchAndSynthesizeAnswer,
     fetchAndSummarizePage,
@@ -52,11 +57,46 @@
   let showStats = false;
   let showAssistantDrawer = false;
   let showMoodCheckin = false;
-  let activeAssistantTab: 'notes' | 'tasks' | 'wellness' | 'ideate' | 'web' | 'mood' | 'settings' = 'notes';
+  let showMorningBriefing = false;
+  let morningBriefingData: MorningBriefingData | null = null;
+  let isBriefingLoading = false;
+  let activeAssistantTab: 'notes' | 'tasks' | 'focus' | 'wardrobe' | 'wellness' | 'ideate' | 'web' | 'mood' | 'settings' = 'notes';
+  let pendingVisionImage: string | null = null;
+  let isCapturingScreen = false;
+  let isVisionAnalyzing = false;
   let wellnessInterval: number | null = null;
-  let voiceHint = `Say "Hey ${$profileStore?.petName || 'Matcha'}" or type below!`;
+  let voiceHint = `Say "Hey ${$profileStore?.petName || 'Mochi'}" (or "Hey Matcha") or type below!`;
   let userChatText = '';
-  let lastModelSource = 'LFM3 (lfm3-audio-2b)';
+  let lastModelSource = 'Local LM Studio';
+
+  // Drag-and-scroll tracking for top actions menu
+  let topActionsTrack: HTMLElement | null = null;
+  let isDraggingActions = false;
+  let startActionsX = 0;
+  let scrollActionsStart = 0;
+
+  function handleActionsWheel(e: WheelEvent) {
+    if (!topActionsTrack) return;
+    topActionsTrack.scrollLeft += e.deltaY || e.deltaX;
+  }
+
+  function handleActionsMouseDown(e: MouseEvent) {
+    if (!topActionsTrack) return;
+    isDraggingActions = true;
+    startActionsX = e.pageX - topActionsTrack.offsetLeft;
+    scrollActionsStart = topActionsTrack.scrollLeft;
+  }
+
+  function handleActionsMouseMove(e: MouseEvent) {
+    if (!isDraggingActions || !topActionsTrack) return;
+    const x = e.pageX - topActionsTrack.offsetLeft;
+    const walk = (x - startActionsX) * 1.4;
+    topActionsTrack.scrollLeft = scrollActionsStart - walk;
+  }
+
+  function handleActionsMouseUp() {
+    isDraggingActions = false;
+  }
 
   // Conversational state for Wake-Word gate & Active Turn Window
   let isAwake = false;
@@ -72,12 +112,12 @@
     }
   }
 
-  function resetAwakeTimer() {
+  function resetAwakeTimer(overrideSeconds?: number) {
     if (awakeTimer) {
       clearTimeout(awakeTimer);
       awakeTimer = null;
     }
-    const timeoutSec = $profileStore.wakeWordTimeoutSeconds || 10;
+    const timeoutSec = overrideSeconds || $profileStore.wakeWordTimeoutSeconds || 10;
     awakeTimer = window.setTimeout(() => {
       putToSleep(false);
     }, timeoutSec * 1000);
@@ -89,7 +129,11 @@
       awakeTimer = null;
     }
     isAwake = false;
-    voiceHint = `Say "Hey ${$profileStore.petName}" or type below!`;
+    const wakeHintName =
+      $profileStore.petName.toLowerCase() === 'mochi'
+        ? 'Mochi" (or "Hey Matcha'
+        : $profileStore.petName;
+    voiceHint = `Say "Hey ${wakeHintName}" or type below!`;
     if (notifyUser) {
       const farewell = `Going to sleep! Say "Hey ${$profileStore.petName}" whenever you need me. 💤`;
       statusText = farewell;
@@ -112,7 +156,105 @@
     }
   }
 
+  async function handleCaptureScreen(interactive = false, promptToAnalyze?: string) {
+    if (isCapturingScreen) return;
+    isCapturingScreen = true;
+    isAwake = true;
+    resetAwakeTimer(35);
+    statusText = interactive
+      ? 'Click and drag on your screen to select an area... 📸'
+      : (promptToAnalyze ? 'Capturing screen to inspect... 📸' : 'Capturing screen... 📸');
+    try {
+      const { invoke } = await import('@tauri-apps/api/core');
+      if (!interactive) {
+        await invoke('hide_pet_window');
+        await new Promise((r) => setTimeout(r, 220));
+      }
+      const dataUrl = await invoke<string>('capture_screen', { interactive });
+      await invoke('show_pet_window');
+      if (dataUrl) {
+        pendingVisionImage = dataUrl;
+        isAwake = true;
+        resetAwakeTimer(35);
+        if (promptToAnalyze) {
+          await handleVisionSubmit(promptToAnalyze);
+        } else {
+          statusText = `Captured screen! What should I analyze for you? 📸`;
+          speakCompanion(statusText);
+        }
+      }
+    } catch (err) {
+      console.warn('Screen capture cancelled or failed:', err);
+      const { invoke } = await import('@tauri-apps/api/core');
+      await invoke('show_pet_window');
+    } finally {
+      isCapturingScreen = false;
+    }
+  }
+
+  async function handleVisionSubmit(customPrompt?: string) {
+    if (!pendingVisionImage || isVisionAnalyzing) return;
+    isVisionAnalyzing = true;
+    isAwake = true;
+    resetAwakeTimer(35);
+    const prompt = customPrompt || userChatText.trim() || 'Look at this screenshot and explain any errors, bugs, or key details.';
+    userChatText = '';
+    statusText = `Inspecting image with vision model... 🔍`;
+    mood.setExcited();
+
+    try {
+      const res = await queryVisionBackend(
+        prompt,
+        pendingVisionImage,
+        $profileStore.petName,
+        $profileStore.userName
+      );
+      if (res.ok && res.text) {
+        lastModelSource = res.model;
+        statusText = res.text;
+        speakCompanion(statusText);
+        gamificationStore.awardExpAndCoins(20, 5, 'Vision inspection');
+        pendingVisionImage = null;
+      } else {
+        statusText = res.text || `I couldn't analyze the image. Please verify your LLM model supports vision or configure an API key in Settings!`;
+        speakCompanion(statusText);
+        pendingVisionImage = null;
+      }
+    } catch (err) {
+      statusText = `Vision request failed: ${err}`;
+      pendingVisionImage = null;
+    } finally {
+      isVisionAnalyzing = false;
+      isAwake = true;
+      resetAwakeTimer(25);
+    }
+  }
+
+  function handleWindowPaste(e: ClipboardEvent) {
+    const items = e.clipboardData?.items;
+    if (!items) return;
+    for (let i = 0; i < items.length; i++) {
+      if (items[i].type.indexOf('image') !== -1) {
+        const file = items[i].getAsFile();
+        if (file) {
+          const reader = new FileReader();
+          reader.onload = (event) => {
+            pendingVisionImage = event.target?.result as string;
+            statusText = `Pasted screenshot from clipboard! What should I analyze? 📋✨`;
+            speakCompanion(statusText);
+          };
+          reader.readAsDataURL(file);
+          break;
+        }
+      }
+    }
+  }
+
   function handleTextChatSubmit() {
+    if (pendingVisionImage) {
+      handleVisionSubmit(userChatText);
+      return;
+    }
     const text = userChatText.trim();
     if (!text) return;
     userChatText = '';
@@ -144,10 +286,15 @@
 
   // Echo guard state to prevent acoustic self-hearing feedback loops
   let isCompanionSpeaking = false;
+  let prevCompanionSpeaking = false;
   let lastCompanionSpokeTime = 0;
-  let recentMochiUtterances: string[] = [];
+  let recentMochiUtterances: { text: string; at: number }[] = [];
   let lastHandledTranscript = '';
   let lastTranscriptTime = 0;
+  let lastAcceptedWebSpeechAt = 0;
+  let isDestroyed = false;
+  let wsReconnectTimer: number | null = null;
+  let speechStartedAsBargeIn = false;
 
   let isDancing = false;
   let isHeadOnPalm = false;
@@ -223,19 +370,19 @@
     }
   }
 
-  $: {
+  $: if ($isSpeaking !== prevCompanionSpeaking) {
+    prevCompanionSpeaking = $isSpeaking;
     isCompanionSpeaking = $isSpeaking;
+    lastCompanionSpokeTime = Date.now();
     if ($isSpeaking) {
-      lastCompanionSpokeTime = Date.now();
       speechRecognizer?.setMuted(true);
     } else {
-      lastCompanionSpokeTime = Date.now();
-      // Keep recognizer muted for 1.3s after speech to let speaker echo and room reverberation fade
+      // Keep recognizer muted briefly after speech to let speaker echo fade
       setTimeout(() => {
         if (!$isSpeaking) {
           speechRecognizer?.setMuted(false);
         }
-      }, 1300);
+      }, 350);
       // Give user the full active conversation window to respond after companion finishes speaking
       if (isAwake && $profileStore.wakeWordEnabled) {
         resetAwakeTimer();
@@ -244,33 +391,60 @@
   }
 
   function recordMochiUtterance(text: string) {
-    lastCompanionSpokeTime = Date.now();
-    const clean = text.toLowerCase().replace(/[^a-z0-9 ]/g, ' ').trim();
+    const now = Date.now();
+    lastCompanionSpokeTime = now;
+    const clean = text.toLowerCase().replace(/[^a-z0-9 ]/g, ' ').replace(/\s+/g, ' ').trim();
     if (clean) {
-      recentMochiUtterances.push(clean);
-      if (recentMochiUtterances.length > 10) recentMochiUtterances.shift();
+      recentMochiUtterances = [
+        ...recentMochiUtterances.filter((u) => now - u.at < 10000),
+        { text: clean, at: now },
+      ].slice(-10);
     }
   }
 
   function isEchoOfMochi(transcript: string): boolean {
-    const cleanUser = transcript.toLowerCase().replace(/[^a-z0-9 ]/g, ' ').trim();
+    const now = Date.now();
+    const speaking = isCompanionSpeaking || $isSpeaking;
+    // Acoustic speaker echo can only occur while speaking or within ~1.2s after TTS ends
+    if (!speaking && now - lastCompanionSpokeTime > 1200) {
+      return false;
+    }
+
+    const cleanUser = transcript.toLowerCase().replace(/[^a-z0-9 ]/g, ' ').replace(/\s+/g, ' ').trim();
     if (!cleanUser) return true;
 
     const userWords = cleanUser.split(/\s+/).filter(Boolean);
     if (userWords.length === 0) return true;
 
-    for (const mochiUtterance of recentMochiUtterances) {
-      if (mochiUtterance.includes(cleanUser) || cleanUser.includes(mochiUtterance)) {
+    for (const item of recentMochiUtterances) {
+      if (now - item.at > 3000 && !speaking) continue;
+      const mochiUtterance = item.text;
+
+      // Exact full match is always an echo
+      if (cleanUser === mochiUtterance) {
         return true;
       }
-      const mochiWords = new Set(mochiUtterance.split(/\s+/).filter(Boolean));
-      let matchCount = 0;
-      for (const w of userWords) {
-        if (mochiWords.has(w)) matchCount++;
-      }
-      const overlap = matchCount / Math.max(userWords.length, 1);
-      if (overlap >= 0.6) {
-        return true;
+
+      // If companion is actively speaking out loud, drop utterances that are substrings of Mochi's words
+      if (speaking) {
+        if (mochiUtterance.includes(cleanUser) || cleanUser.includes(mochiUtterance)) {
+          return true;
+        }
+        const mochiWords = new Set(mochiUtterance.split(/\s+/).filter(Boolean));
+        let matchCount = 0;
+        for (const w of userWords) {
+          if (mochiWords.has(w)) matchCount++;
+        }
+        const overlap = matchCount / Math.max(userWords.length, 1);
+        if (overlap >= 0.75 && userWords.length >= 3) {
+          return true;
+        }
+      } else {
+        // Once speech has ended, only filter if the user's utterance is substantial (>= 4 words)
+        // and is mostly an exact subset of what Mochi said. Never drop short queries (1-3 words)!
+        if (userWords.length >= 4 && mochiUtterance.includes(cleanUser)) {
+          return true;
+        }
       }
     }
     return false;
@@ -303,17 +477,31 @@
   const LFM3_WS_URL = 'ws://localhost:8765';
 
   function connectLFM3() {
+    if (isDestroyed) return;
+    if (wsReconnectTimer) {
+      clearTimeout(wsReconnectTimer);
+      wsReconnectTimer = null;
+    }
+    if (ws) {
+      try {
+        ws.onclose = null;
+        ws.close();
+      } catch {}
+      ws = null;
+    }
     try {
-      ws = new WebSocket(LFM3_WS_URL);
-      ws.binaryType = 'arraybuffer';
+      const socket = new WebSocket(LFM3_WS_URL);
+      socket.binaryType = 'arraybuffer';
+      ws = socket;
 
-      ws.onopen = () => {
+      socket.onopen = () => {
+        if (isDestroyed || ws !== socket) return;
         isConnected = true;
         const targetUser = safeUserName($profileStore.userName, $profileStore.petName);
         if (!statusText) {
           statusText = `${$profileStore.petName} is listening! Powered by ${$profileStore.modelMode === 'api' ? $profileStore.apiModel : $profileStore.localModel}, ${targetUser}! 🍡`;
         }
-        ws?.send(
+        socket.send(
           JSON.stringify({
             type: 'handshake',
             pet_name: $profileStore.petName,
@@ -323,7 +511,8 @@
         );
       };
 
-      ws.onmessage = (e) => {
+      socket.onmessage = (e) => {
+        if (isDestroyed || ws !== socket) return;
         if (typeof e.data === 'string') {
           try {
             const msg = JSON.parse(e.data);
@@ -374,11 +563,10 @@
             }
 
             if (msg.type === 'transcript') {
-              // Server-side Whisper transcription of VAD audio. Skip it if the
-              // browser's Web Speech recognizer already delivered this utterance.
-              const webSpeechAt = speechRecognizer?.lastResultAt?.() || 0;
-              if (Date.now() - webSpeechAt > 4000 && msg.text) {
-                handleSpeechTranscript(msg.text);
+              // Server-side Whisper transcription of VAD audio. Only skip if Web Speech
+              // already delivered an ACCEPTED utterance within the last 2.5s.
+              if (Date.now() - lastAcceptedWebSpeechAt > 2500 && msg.text) {
+                handleSpeechTranscript(msg.text, 'whisper');
               }
               return;
             }
@@ -432,19 +620,25 @@
         }
       };
 
-      ws.onclose = () => {
-        setTimeout(() => {
+      socket.onclose = () => {
+        if (isDestroyed || ws !== socket) return;
+        isConnected = false;
+        wsReconnectTimer = window.setTimeout(() => {
+          wsReconnectTimer = null;
           connectLFM3();
-        }, 4000);
+        }, 3000);
       };
 
-      ws.onerror = () => {};
+      socket.onerror = () => {};
     } catch (e) {
       console.warn('WebSocket error:', e);
     }
   }
 
-  function handleSpeechTranscript(transcript: string) {
+  function handleSpeechTranscript(
+    transcript: string,
+    source: 'webspeech' | 'whisper' = 'webspeech'
+  ) {
     const text = transcript.trim();
     if (!text) return;
 
@@ -456,49 +650,56 @@
       return;
     }
 
-    // 2. Drop if within reverberation cooldown window
-    if (now - lastCompanionSpokeTime < 1300) {
+    // 2. Drop if within brief reverberation cooldown window
+    if (now - lastCompanionSpokeTime < 350) {
       console.log('[EchoGuard] Dropped transcript during reverberation cooldown:', text);
       return;
     }
 
-    // 3. Drop if transcript is an echo of something Mochi just said
-    if (isEchoOfMochi(text)) {
+    // --- WAKE-WORD & CONVERSATIONAL TURN GATE ---
+    // Always include both 'Mochi' and 'Matcha' as recognized wake-words alongside the custom name
+    const wake = evaluateWakeWord(text, $profileStore.petName, ['Mochi', 'Matcha']);
+
+    // 3. Drop if transcript is a recent acoustic echo of Mochi (never block a pure wake-up call!)
+    if (!(wake.hasWakeWord && wake.isOnlyWakeWord) && isEchoOfMochi(text)) {
       console.log('[EchoGuard] Dropped transcript matching recent Mochi speech:', text);
       return;
     }
 
-    // 4. Drop rapid identical duplicates within 2.5 seconds
-    if (text.toLowerCase() === lastHandledTranscript.toLowerCase() && now - lastTranscriptTime < 2500) {
+    // Case A: User explicitly asked to sleep / dismiss ("go to sleep", "never mind", "bye")
+    if (wake.isDismissal) {
+      if (isAwake || !$profileStore.wakeWordEnabled) {
+        console.log('[WakeWord] User dismissed conversation:', text);
+        if (source === 'webspeech') lastAcceptedWebSpeechAt = now;
+        putToSleep(true);
+        return;
+      }
+    }
+
+    // If wake-word enforcement is enabled, check wake-word BEFORE recording duplicate state
+    if ($profileStore.wakeWordEnabled && !isAwake && !wake.hasWakeWord) {
+      console.log('[WakeWord] Ignored background speech (wake word not detected):', text);
+      voiceHint = `Heard: "${text.slice(0, 24)}..." • (Say "Hey ${$profileStore.petName}" or "Hey Matcha")`;
+      return;
+    }
+
+    // 4. Drop rapid identical duplicates within 2.0s (EchoGuard) — never drop wake-up when asleep!
+    const isRapidDuplicate =
+      text.toLowerCase() === lastHandledTranscript.toLowerCase() && now - lastTranscriptTime < 2000;
+    if (isRapidDuplicate && (isAwake || !wake.hasWakeWord)) {
       console.log('[EchoGuard] Dropped rapid duplicate transcript:', text);
       return;
     }
 
     lastHandledTranscript = text;
     lastTranscriptTime = now;
-
-    // --- WAKE-WORD & CONVERSATIONAL TURN GATE ---
-    const wake = evaluateWakeWord(text, $profileStore.petName);
-
-    // Case A: User explicitly asked to sleep / dismiss ("go to sleep", "never mind", "bye")
-    if (wake.isDismissal) {
-      if (isAwake || !$profileStore.wakeWordEnabled) {
-        console.log('[WakeWord] User dismissed conversation:', text);
-        putToSleep(true);
-        return;
-      }
+    if (source === 'webspeech') {
+      lastAcceptedWebSpeechAt = now;
     }
 
     // If wake-word enforcement is enabled:
     if ($profileStore.wakeWordEnabled) {
       if (!isAwake) {
-        // Companion is resting: MUST contain the pet's name or wake phrase
-        if (!wake.hasWakeWord) {
-          console.log('[WakeWord] Ignored background speech (wake word not detected):', text);
-          voiceHint = `Heard: "${text.slice(0, 24)}..." • (Say "Hey ${$profileStore.petName}" first)`;
-          return;
-        }
-
         // Wake word detected!
         console.log('[WakeWord] Wake word detected! Waking companion:', text);
         autonomousCompanion?.recordInteraction();
@@ -597,11 +798,38 @@
     statusText = `Thinking... 🍡`;
     mood.setExcited();
 
+    // If an image/screenshot is already pending for analysis, route user prompt directly to vision!
+    if (pendingVisionImage) {
+      handleVisionSubmit(text);
+      return;
+    }
+
     // Check local intents first (e.g. water, tasks, mood, web search, web fetch)
     const localCheck = processAssistantIntent(text);
     if (localCheck.handled) {
       if (localCheck.actionResult?.action === 'open_mood_checkin') {
         showMoodCheckin = true;
+      } else if (localCheck.actionResult?.action === 'morning_briefing') {
+        triggerMorningBriefingManual();
+        return;
+      } else if (localCheck.actionResult?.action === 'capture_screen') {
+        const inter = localCheck.actionResult.data?.interactive ?? false;
+        const prompt = localCheck.actionResult.data?.prompt;
+        const auto = localCheck.actionResult.data?.autoAnalyze ?? false;
+        handleCaptureScreen(inter, auto ? (prompt || text) : undefined);
+        return;
+      } else if (localCheck.actionResult?.action === 'start_focus') {
+        statusText = localCheck.replyText || 'Focus mode started! 🍅';
+        speakCompanion(statusText);
+        return;
+      } else if (
+        localCheck.actionResult?.action === 'stop_focus' ||
+        localCheck.actionResult?.action === 'pause_focus' ||
+        localCheck.actionResult?.action === 'resume_focus'
+      ) {
+        statusText = localCheck.replyText || localCheck.actionResult.message;
+        speakCompanion(statusText);
+        return;
       } else if (localCheck.actionResult?.action === 'web_search') {
         const q = localCheck.actionResult.data?.query || text;
         handleWebSearchIntent(q);
@@ -692,7 +920,19 @@
       const actionMatch = res.text.match(/\[ACTION:\s*([a-zA-Z0-9_]+)(?:\s+([\s\S]*?))?\]/i);
       if (actionMatch) {
         const act = actionMatch[1];
-        if (act === 'web_fetch') {
+        if (act === 'capture_screen') {
+          let inter = false;
+          let prompt = transcript;
+          let auto = true;
+          try {
+            const data = JSON.parse(actionMatch[2] || '{}');
+            inter = data.interactive ?? false;
+            prompt = data.prompt || prompt;
+            if (data.autoAnalyze !== undefined) auto = data.autoAnalyze;
+          } catch {}
+          handleCaptureScreen(inter, auto ? prompt : undefined);
+          return;
+        } else if (act === 'web_fetch') {
           let u = '';
           try {
             const data = JSON.parse(actionMatch[2] || '{}');
@@ -733,7 +973,7 @@
   function setupVoiceInput() {
     // 1. Web Speech Recognizer for accurate English words (Hey Matcha, Add task, etc.)
     speechRecognizer = createSpeechRecognizer({
-      onTranscript: handleSpeechTranscript,
+      onTranscript: (t) => handleSpeechTranscript(t, 'webspeech'),
       // `isListening` is driven by VAD (actual speech activity), not by the recognizer being armed
       onListeningChange: () => {},
     });
@@ -741,9 +981,12 @@
 
     // 2. VAD Controller for sound activity & barge-in
     vadController = createVAD({
-      positiveSpeechThreshold: 0.65,
-      negativeSpeechThreshold: 0.40,
-      minSpeechFrames: 5,
+      positiveSpeechThreshold: 0.50,
+      negativeSpeechThreshold: 0.35,
+      minSpeechFrames: 3,
+      onStreamReady: (stream) => {
+        autonomousCompanion?.attachStream(stream);
+      },
       onSpeechStart: () => {
         // If companion is speaking when user speaks, trigger barge-in
         if (isCompanionSpeaking || $isSpeaking) {
@@ -751,7 +994,10 @@
           window.speechSynthesis.cancel();
           audioPlayer.bargeIn(ws);
           isSpeaking.set(false);
-          lastCompanionSpokeTime = Date.now();
+          lastCompanionSpokeTime = 0;
+          speechStartedAsBargeIn = true;
+        } else {
+          speechStartedAsBargeIn = false;
         }
         isListening = true;
         mood.setExcited();
@@ -766,10 +1012,16 @@
         if (isAwake || !$profileStore.wakeWordEnabled) {
           voiceHint = `✨ Awake • Listening (${$profileStore.wakeWordTimeoutSeconds || 10}s window)`;
         } else {
-          voiceHint = `Say "Hey ${$profileStore.petName}" or type below!`;
+          const wakeHintName =
+            $profileStore.petName.toLowerCase() === 'mochi'
+              ? 'Mochi" (or "Hey Matcha'
+              : $profileStore.petName;
+          voiceHint = `Say "Hey ${wakeHintName}" or type below!`;
         }
-        // Suppress VAD audio if it occurred during/right after pet speaking (room echo suppression)
-        if (isCompanionSpeaking || (Date.now() - lastCompanionSpokeTime < 1200)) {
+        // Suppress VAD audio if it occurred during pet speaking (room echo suppression)
+        const isBarge = speechStartedAsBargeIn;
+        speechStartedAsBargeIn = false;
+        if (!isBarge && (isCompanionSpeaking || (Date.now() - lastCompanionSpokeTime < 800))) {
           return;
         }
         if (ws && ws.readyState === WebSocket.OPEN) {
@@ -850,14 +1102,34 @@
     speakCompanion(prompt);
   }
 
-  function openAssistantTab(tab: 'notes' | 'tasks' | 'wellness' | 'ideate' | 'web' | 'mood' | 'settings') {
+  async function triggerMorningBriefingManual(isAuto = false) {
+    if (isBriefingLoading) return;
+    isBriefingLoading = true;
+    statusText = `Preparing your morning briefing, ${$profileStore.userName}... ⛅`;
+    try {
+      const data = await fetchMorningBriefing($profileStore.userCity);
+      morningBriefingData = data;
+      showMorningBriefing = true;
+      statusText = data.spokenText;
+      speakCompanion(data.spokenText);
+      invokeTauri('show_pet_window');
+    } catch (err) {
+      console.error('Failed fetching morning briefing:', err);
+      statusText = `Good morning ${$profileStore.userName}! Ready for a fantastic day! ✨`;
+      speakCompanion(statusText);
+    } finally {
+      isBriefingLoading = false;
+    }
+  }
+
+  function openAssistantTab(tab: 'notes' | 'tasks' | 'focus' | 'wellness' | 'ideate' | 'web' | 'mood' | 'settings') {
     activeAssistantTab = tab;
     showAssistantDrawer = true;
     showStats = false;
   }
 
   function handleOnboardingCompleted() {
-    const greeting = `Welcome, ${$profileStore.userName}! I'm ${$profileStore.petName}, your LFM3 desktop assistant! 🍡`;
+    const greeting = `Welcome, ${$profileStore.userName}! I'm ${$profileStore.petName}, your desktop companion! 🍡`;
     statusText = greeting;
     mood.setExcited();
     speakCompanion(greeting);
@@ -926,7 +1198,11 @@
       isCompanionSpeaking: () => isCompanionSpeaking || $isSpeaking,
       isUserSpeaking: () => isListening,
     });
-    autonomousCompanion.start();
+    autonomousCompanion.start(vadController?.getStream());
+    const stream = vadController?.getStream();
+    if (stream) {
+      autonomousCompanion.attachStream(stream);
+    }
 
     wellnessInterval = window.setInterval(() => {
       wellnessStore.checkReminders((type, reminderMsg) => {
@@ -963,9 +1239,30 @@
     } catch (err) {
       console.warn('Tauri event listeners skipped:', err);
     }
+
+    if (shouldOfferMorningBriefing()) {
+      window.setTimeout(() => {
+        if (!$isSpeaking && !showMoodCheckin && !showAssistantDrawer) {
+          triggerMorningBriefingManual(true);
+        }
+      }, 4000);
+    }
+
+    const handleFocus = () => {
+      speechRecognizer?.ensureActive?.();
+    };
+    window.addEventListener('focus', handleFocus);
+    window.addEventListener('paste', handleWindowPaste);
   });
 
   onDestroy(() => {
+    isDestroyed = true;
+    window.removeEventListener('focus', handleFocus);
+    window.removeEventListener('paste', handleWindowPaste);
+    if (wsReconnectTimer) {
+      clearTimeout(wsReconnectTimer);
+      wsReconnectTimer = null;
+    }
     mood.stopDecay();
     vadController?.destroy();
     autonomousCompanion?.destroy();
@@ -975,7 +1272,13 @@
     if (wellnessInterval) clearInterval(wellnessInterval);
     if (danceTimer) clearTimeout(danceTimer);
     if (headOnPalmTimer) clearTimeout(headOnPalmTimer);
-    if (ws) ws.close();
+    if (ws) {
+      try {
+        ws.onclose = null;
+        ws.close();
+      } catch {}
+      ws = null;
+    }
   });
 
   $: petStats = mood.stats;
@@ -992,35 +1295,111 @@
     <MoodCheckinModal on:close={() => (showMoodCheckin = false)} />
   {/if}
 
+  <!-- Morning Briefing Modal -->
+  {#if showMorningBriefing && morningBriefingData}
+    <MorningBriefingModal
+      briefing={morningBriefingData}
+      on:close={() => (showMorningBriefing = false)}
+      on:startFocus={() => openAssistantTab('focus')}
+    />
+  {/if}
+
+  <!-- Floating Focus Timer Badge -->
+  {#if $focusStore.isActive}
+    <div
+      class="floating-focus-badge"
+      class:paused={$focusStore.isPaused}
+      on:click={() => openAssistantTab('focus')}
+      title="Click to view Focus Timer"
+      role="button"
+      tabindex="0"
+      on:keydown={(e) => (e.key === 'Enter' || e.key === ' ') && openAssistantTab('focus')}
+    >
+      <span class="focus-badge-icon">{$focusStore.mode === 'work' ? '🍅' : '🍵'}</span>
+      <span class="focus-badge-time">
+        {Math.floor($focusStore.timeLeftSeconds / 60)}:{String($focusStore.timeLeftSeconds % 60).padStart(2, '0')}
+      </span>
+      {#if $focusStore.taskName}
+        <span class="focus-badge-task">{$focusStore.taskName}</span>
+      {/if}
+      {#if $focusStore.isPaused}
+        <span class="focus-badge-status">(Paused)</span>
+      {/if}
+    </div>
+  {/if}
+
   <!-- Top bar with status pill & shortcuts -->
   <header class="top-nav">
-    <div class="connection-pill" title={isConnected ? 'Connected to LFM3-Audio-2B via LM Studio' : 'Local LM Studio / Voice Mode'}>
-      <span class="status-indicator" class:online={isConnected}></span>
-      <span class="indicator-text">{$profileStore.petName}</span>
-      <span class="badge-role">LFM3</span>
+    <div class="top-left-group">
+      <div
+        class="connection-pill"
+        title={isConnected ? `${$profileStore.petName} is ready to serve! 🌸 (Click to customize character)` : `${$profileStore.petName} (Click to customize character)`}
+        role="button"
+        tabindex="0"
+        on:click={() => openAssistantTab('wardrobe')}
+        on:keydown={(e) => (e.key === 'Enter' || e.key === ' ') && openAssistantTab('wardrobe')}
+      >
+        <span class="status-indicator" class:online={isConnected}></span>
+        <span class="indicator-text">{$profileStore.petName}</span>
+      </div>
+
+      <div
+        class="level-badge-pill"
+        on:click={() => openAssistantTab('wardrobe')}
+        title="LVL {$gamificationStore.level}: {$gamificationStore.levelTitle} • {$gamificationStore.coins} Coins"
+        role="button"
+        tabindex="0"
+        on:keydown={(e) => (e.key === 'Enter' || e.key === ' ') && openAssistantTab('wardrobe')}
+      >
+        <span class="level-badge-text">LVL {$gamificationStore.level}</span>
+        <span class="coins-badge-text">🪙 {$gamificationStore.coins}</span>
+      </div>
     </div>
 
-    <div class="top-actions">
-      <button
-        class="icon-btn"
-        class:ui-toggle-on={uiHidden}
-        on:click={() => (uiHidden = !uiHidden)}
-        title={uiHidden ? 'Show chat & controls' : 'Hide chat & controls (companion only)'}
+    <!-- Scrollable & draggable action menu -->
+    <div class="top-actions-wrapper">
+      <div
+        class="top-actions-track"
+        bind:this={topActionsTrack}
+        role="toolbar"
+        aria-label="Quick action buttons"
+        tabindex="0"
+        on:wheel|passive={handleActionsWheel}
+        on:mousedown={handleActionsMouseDown}
+        on:mousemove={handleActionsMouseMove}
+        on:mouseup={handleActionsMouseUp}
+        on:mouseleave={handleActionsMouseUp}
       >
-        {uiHidden ? '👁️' : '🙈'}
-      </button>
-      <button class="icon-btn wrapup-icon-btn" on:click={triggerMoodCheckin} title="End-of-Work Mood Check-in 🌅">
-        🌅
-      </button>
-      <button class="icon-btn" on:click={() => (showStats = !showStats)} title="Companion Stats">
-        📊
-      </button>
-      <button class="icon-btn" on:click={() => openAssistantTab('settings')} title="Settings & Voice">
-        ⚙️
-      </button>
-      <button class="icon-btn" on:click={hideWindow} title="Minimize to Tray (Cmd+Shift+P to summon)">
-        ✕
-      </button>
+        <button
+          class="icon-btn"
+          class:ui-toggle-on={uiHidden}
+          on:click={() => (uiHidden = !uiHidden)}
+          title={uiHidden ? 'Show chat & controls' : 'Hide chat & controls (companion only)'}
+        >
+          {uiHidden ? '👁️' : '🙈'}
+        </button>
+        <button class="icon-btn" on:click={() => handleCaptureScreen(true)} title="Capture Screen / Area 📸">
+          📸
+        </button>
+        <button class="icon-btn" on:click={() => triggerMorningBriefingManual()} title="Morning Briefing ⛅">
+          ⛅
+        </button>
+        <button class="icon-btn" on:click={() => openAssistantTab('focus')} title="Focus Timer 🍅">
+          🍅
+        </button>
+        <button class="icon-btn wrapup-icon-btn" on:click={triggerMoodCheckin} title="End-of-Work Mood Check-in 🌅">
+          🌅
+        </button>
+        <button class="icon-btn" on:click={() => (showStats = !showStats)} title="Companion Stats 📊">
+          📊
+        </button>
+        <button class="icon-btn" on:click={() => openAssistantTab('settings')} title="Settings & Voice ⚙️">
+          ⚙️
+        </button>
+        <button class="icon-btn" on:click={hideWindow} title="Minimize to Tray (Cmd+Shift+P to summon)">
+          ✕
+        </button>
+      </div>
     </div>
   </header>
 
@@ -1053,28 +1432,35 @@
 
   <!-- Assistant Drawer Panel (Notes, Tasks, Care, Ideas, Mood) -->
   {#if showAssistantDrawer}
-    <AssistantDrawer bind:activeTab={activeAssistantTab} on:close={() => (showAssistantDrawer = false)} />
+    <AssistantDrawer
+      bind:activeTab={activeAssistantTab}
+      on:openMorningBriefing={() => triggerMorningBriefingManual()}
+      on:close={() => (showAssistantDrawer = false)}
+    />
   {/if}
 
   <!-- Main Interactive Pet Character -->
   <section class="canvas-section">
-    {#if $profileStore.avatar === 'vrm'}
-      <Vrm3DCanvas
-        mood={$mood}
-        {isListening}
-        isSpeaking={$isSpeaking}
-        {isDancing}
-        {isHeadOnPalm}
-        affection={$petStats.affection}
-        hunger={$petStats.hunger}
-        energy={$petStats.energy}
-        name={$profileStore.petName}
-        compact={uiHidden}
-        {petSignal}
-        {feedSignal}
-        {gestureCmd}
-        on:pet={(e) => handlePet(e.detail?.zone ?? 'head', false)}
-      />
+    {#if $profileStore.avatar === 'vrm' || $profileStore.avatar === 'qiqi'}
+      {#key $profileStore.avatar}
+        <Vrm3DCanvas
+          modelUrl={$profileStore.avatar === 'qiqi' ? '/models/qiqi.vrm' : '/models/mina.vrm'}
+          mood={$mood}
+          {isListening}
+          isSpeaking={$isSpeaking}
+          {isDancing}
+          {isHeadOnPalm}
+          affection={$petStats.affection}
+          hunger={$petStats.hunger}
+          energy={$petStats.energy}
+          name={$profileStore.petName}
+          compact={uiHidden}
+          {petSignal}
+          {feedSignal}
+          {gestureCmd}
+          on:pet={(e) => handlePet(e.detail?.zone ?? 'head', false)}
+        />
+      {/key}
     {:else if $profileStore.avatar === 'anime'}
       <AnimeGirlCanvas
         mood={$mood}
@@ -1119,18 +1505,45 @@
         <span class="bubble-name">{$profileStore.petName}</span>
         <span class="bubble-brain-tag" title="Inference Brain">🧠 {lastModelSource}</span>
       </div>
-      <p class="bubble-text">{statusText || `${$profileStore.petName} is listening with LFM3... 🍡`}</p>
+      <p class="bubble-text">{statusText || `${$profileStore.petName} is listening... 🍡`}</p>
     </div>
+
+    <!-- Vision Screenshot Attachment Card -->
+    {#if pendingVisionImage}
+      <div class="vision-attachment-card">
+        <div class="vision-thumb-wrap">
+          <img src={pendingVisionImage} alt="Screen capture" class="vision-preview-img" />
+          <span class="vision-badge">📸 ATTACHED</span>
+        </div>
+        <div class="vision-action-group">
+          <span class="vision-prompt-title">Analyze screenshot with {$profileStore.petName}:</span>
+          <div class="vision-quick-chips">
+            <button type="button" class="vision-chip" on:click={() => handleVisionSubmit('Explain any errors or bugs shown here 🐞')}>🐞 Errors</button>
+            <button type="button" class="vision-chip" on:click={() => handleVisionSubmit('Explain and review this code or screen 💻')}>💻 Code</button>
+            <button type="button" class="vision-chip" on:click={() => handleVisionSubmit('What do you see here? Give me key takeaways 🔍')}>🔍 Summary</button>
+          </div>
+        </div>
+        <button type="button" class="vision-remove-btn" on:click={() => (pendingVisionImage = null)} title="Remove attachment">✕</button>
+      </div>
+    {/if}
 
     <!-- Quick Chat / Command Bar to talk to LFM3 directly -->
     <form class="quick-chat-container" on:submit|preventDefault={handleTextChatSubmit}>
+      <button
+        type="button"
+        class="quick-chat-camera"
+        on:click={() => handleCaptureScreen(true)}
+        title="Capture Screen / Area 📸"
+      >
+        📸
+      </button>
       <input
         type="text"
         class="quick-chat-input"
         bind:value={userChatText}
-        placeholder="Type or speak to {$profileStore.petName}..."
+        placeholder={pendingVisionImage ? "Ask about this screenshot..." : `Type or speak to ${$profileStore.petName}...`}
       />
-      <button type="submit" class="quick-chat-send" title="Send to LFM3">
+      <button type="submit" class="quick-chat-send" title={pendingVisionImage ? "Analyze with Vision" : "Send"}>
         ➤
       </button>
     </form>
@@ -1160,6 +1573,12 @@
       </button>
       <button class="assist-pill" on:click={() => openAssistantTab('tasks')} title="Tasks">
         ✅ Tasks
+      </button>
+      <button class="assist-pill" on:click={() => openAssistantTab('focus')} title="Pomodoro Focus Timer">
+        🍅 Focus
+      </button>
+      <button class="assist-pill" on:click={() => openAssistantTab('wardrobe')} title="Level & 3D Accessories">
+        🎀 Style
       </button>
       <button class="assist-pill" on:click={() => openAssistantTab('wellness')} title="Water & Stretch Reminders">
         💧 Care
@@ -1249,25 +1668,266 @@
     -webkit-app-region: no-drag;
   }
 
+  .floating-focus-badge {
+    position: absolute;
+    top: 42px;
+    left: 50%;
+    transform: translateX(-50%);
+    background: rgba(255, 255, 255, 0.92);
+    border: 1.5px solid #fecaca;
+    border-radius: 999px;
+    padding: 3px 10px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    z-index: 25;
+    cursor: pointer;
+    box-shadow: 0 4px 12px rgba(239, 68, 68, 0.15);
+    backdrop-filter: blur(6px);
+    -webkit-backdrop-filter: blur(6px);
+    transition: all 0.2s ease;
+    -webkit-app-region: no-drag;
+  }
+
+  .floating-focus-badge:hover {
+    transform: translateX(-50%) translateY(-1px);
+    box-shadow: 0 6px 16px rgba(239, 68, 68, 0.25);
+    background: #ffffff;
+  }
+
+  .floating-focus-badge.paused {
+    opacity: 0.75;
+    border-color: #fde68a;
+  }
+
+  .focus-badge-icon {
+    font-size: 12px;
+  }
+
+  .focus-badge-time {
+    font-size: 11px;
+    font-weight: 800;
+    font-variant-numeric: tabular-nums;
+    color: #b91c1c;
+  }
+
+  .focus-badge-task {
+    font-size: 10px;
+    font-weight: 600;
+    color: #475569;
+    max-width: 90px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .focus-badge-status {
+    font-size: 9px;
+    color: #d97706;
+    font-weight: 600;
+  }
+
+  .level-badge-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    background: #fdf2f8;
+    border: 1px solid #fbcfe8;
+    padding: 2px 6px;
+    border-radius: 999px;
+    cursor: pointer;
+    transition: all 0.15s ease;
+    -webkit-app-region: no-drag;
+    flex-shrink: 0;
+  }
+
+  .level-badge-pill:hover {
+    transform: translateY(-1px);
+    background: #fce7f3;
+  }
+
+  .level-badge-text {
+    font-size: 9px;
+    font-weight: 800;
+    color: #db2777;
+    letter-spacing: 0.1px;
+  }
+
+  .coins-badge-text {
+    font-size: 9px;
+    font-weight: 700;
+    color: #b45309;
+  }
+
+  /* Vision Screenshot Attachment styles */
+  .vision-attachment-card {
+    background: rgba(255, 255, 255, 0.95);
+    border: 1.5px solid #fed7aa;
+    border-radius: 14px;
+    padding: 8px 10px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    box-shadow: 0 4px 14px rgba(249, 115, 22, 0.12);
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+    animation: slideUpVision 0.2s ease-out;
+    width: 100%;
+    margin-bottom: 2px;
+    -webkit-app-region: no-drag;
+  }
+
+  .vision-thumb-wrap {
+    position: relative;
+    width: 44px;
+    height: 44px;
+    border-radius: 8px;
+    overflow: hidden;
+    border: 1px solid #fed7aa;
+    flex-shrink: 0;
+  }
+
+  .vision-preview-img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+  }
+
+  .vision-badge {
+    position: absolute;
+    bottom: 0;
+    left: 0;
+    right: 0;
+    background: rgba(194, 65, 12, 0.85);
+    color: white;
+    font-size: 6.5px;
+    font-weight: 800;
+    text-align: center;
+    padding: 1px 0;
+  }
+
+  .vision-action-group {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+  }
+
+  .vision-prompt-title {
+    font-size: 10px;
+    font-weight: 700;
+    color: #9a3412;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .vision-quick-chips {
+    display: flex;
+    gap: 4px;
+    overflow-x: auto;
+  }
+
+  .vision-chip {
+    font-size: 9.5px;
+    font-weight: 700;
+    background: #fff7ed;
+    border: 1px solid #fed7aa;
+    color: #c2410c;
+    padding: 2px 6px;
+    border-radius: 6px;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: all 0.15s ease;
+  }
+
+  .vision-chip:hover {
+    background: #ffedd5;
+  }
+
+  .vision-remove-btn {
+    background: none;
+    border: none;
+    color: #94a3b8;
+    cursor: pointer;
+    font-size: 13px;
+    padding: 2px 6px;
+    border-radius: 50%;
+  }
+
+  .vision-remove-btn:hover {
+    color: #ef4444;
+  }
+
+  .quick-chat-camera {
+    background: transparent;
+    border: none;
+    font-size: 14px;
+    cursor: pointer;
+    padding: 4px 6px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 8px;
+    transition: all 0.15s ease;
+    opacity: 0.8;
+  }
+
+  .quick-chat-camera:hover {
+    opacity: 1;
+    background: rgba(0, 0, 0, 0.05);
+  }
+
+  @keyframes slideUpVision {
+    from {
+      opacity: 0;
+      transform: translateY(6px);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0);
+    }
+  }
+
+  .top-left-group {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+
   .connection-pill {
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    background: rgba(255, 255, 255, 0.88);
+    background: rgba(255, 255, 255, 0.92);
     backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
     border: 1px solid rgba(0, 0, 0, 0.08);
     border-radius: 999px;
-    padding: 3px 9px;
+    padding: 2px 8px;
     box-shadow: 0 2px 6px rgba(0, 0, 0, 0.04);
-    cursor: grab;
-    -webkit-app-region: drag;
+    cursor: pointer;
+    -webkit-app-region: no-drag;
+    user-select: none;
+    -webkit-user-select: none;
+    flex-shrink: 0;
+    transition: all 0.15s ease;
+  }
+
+  .connection-pill:hover {
+    background: #ffffff;
+    transform: translateY(-1px);
+    box-shadow: 0 4px 10px rgba(0, 0, 0, 0.08);
   }
 
   .status-indicator {
-    width: 6px;
-    height: 6px;
+    width: 6.5px;
+    height: 6.5px;
     border-radius: 50%;
     background: #eab308;
+    flex-shrink: 0;
   }
 
   .status-indicator.online {
@@ -1279,36 +1939,61 @@
     font-size: 11px;
     font-weight: 700;
     color: #44403c;
+    white-space: nowrap;
   }
 
-  .badge-role {
-    font-size: 9.5px;
-    color: #ff7a2e;
-    font-weight: 600;
-    background: #fff0e6;
-    padding: 1px 5px;
-    border-radius: 999px;
-  }
-
-  .top-actions {
+  .top-actions-wrapper {
+    position: relative;
     display: flex;
-    gap: 4px;
+    align-items: center;
+    min-width: 0;
+    flex: 1;
+    justify-content: flex-end;
+    overflow: hidden;
+    -webkit-app-region: no-drag;
+  }
+
+  .top-actions-track {
+    display: flex;
+    align-items: center;
+    gap: 3px;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scroll-behavior: smooth;
+    scrollbar-width: none;
+    -ms-overflow-style: none;
+    -webkit-overflow-scrolling: touch;
+    padding: 2px 1px;
+    max-width: 100%;
+    cursor: grab;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+
+  .top-actions-track::-webkit-scrollbar {
+    display: none;
+  }
+
+  .top-actions-track:active {
+    cursor: grabbing;
   }
 
   .icon-btn {
-    width: 24px;
-    height: 24px;
+    width: 22px;
+    height: 22px;
+    flex-shrink: 0;
     border-radius: 50%;
     border: 1px solid rgba(0, 0, 0, 0.08);
-    background: rgba(255, 255, 255, 0.85);
+    background: rgba(255, 255, 255, 0.88);
     backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
     display: flex;
     align-items: center;
     justify-content: center;
-    font-size: 11px;
+    font-size: 10.5px;
     color: #57534e;
     cursor: pointer;
-    box-shadow: 0 2px 5px rgba(0, 0, 0, 0.05);
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.04);
     transition: all 0.15s ease;
   }
 

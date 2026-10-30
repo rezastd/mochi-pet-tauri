@@ -20,6 +20,8 @@
   import type { MoodType } from './lib/mood';
   import { VrmAnimator, type Gesture } from './lib/vrm/animator';
   import { setRealisticMaterials } from './lib/vrm/materials';
+  import { gamificationStore } from './lib/gamification';
+  import { syncVrmWardrobe } from './lib/vrm/wardrobe';
 
   export let mood: MoodType = 'happy';
   export let isListening = false;
@@ -80,6 +82,10 @@
   let fxId = 0;
   let noteTimer: number | undefined;
   let dreamTimer: number | undefined;
+
+  $: if (ready && vrm) {
+    syncVrmWardrobe(vrm, $gamificationStore.equippedCosmetics);
+  }
 
   $: moodLabel = isDancing
     ? 'dancing 🎶'
@@ -424,9 +430,16 @@
       });
       const loaded = gltf.userData.vrm as VRM | undefined;
       if (!loaded) throw new Error('File is not a VRM model');
-      VRMUtils.removeUnnecessaryVertices(gltf.scene);
-      VRMUtils.combineSkeletons(gltf.scene);
-      VRMUtils.rotateVRM0(loaded);
+      try {
+        VRMUtils.removeUnnecessaryVertices(gltf.scene);
+        VRMUtils.combineSkeletons(gltf.scene);
+      } catch (optErr) {
+        console.warn('[Vrm3D] Optional optimization skipped:', optErr);
+      }
+      try {
+        VRMUtils.rotateVRM0(loaded);
+      } catch {}
+
       loaded.scene.traverse((o) => {
         o.frustumCulled = false;
         if ((o as THREE.Mesh).isMesh) o.castShadow = true;
@@ -443,9 +456,22 @@
       }
       scene.add(loaded.scene);
       vrm = loaded;
-      setRealisticMaterials(loaded, realistic);
+
+      try {
+        setRealisticMaterials(loaded, realistic);
+      } catch (matErr) {
+        console.warn('[Vrm3D] PBR material conversion skipped:', matErr);
+      }
+
       animator = new VrmAnimator(loaded);
       animator.play('wave', 1);
+
+      try {
+        syncVrmWardrobe(vrm, $gamificationStore.equippedCosmetics);
+      } catch (wErr) {
+        console.warn('[Vrm3D] Wardrobe sync skipped:', wErr);
+      }
+
       updateCamera();
       ready = true;
     } catch (err) {
@@ -463,14 +489,20 @@
   });
 
   onDestroy(() => {
-    cancelAnimationFrame(raf);
-    resizeObs?.disconnect();
-    if (cursorPoll) clearInterval(cursorPoll);
-    if (noteTimer) clearInterval(noteTimer);
-    if (dreamTimer) clearInterval(dreamTimer);
-    if (vrm) VRMUtils.deepDispose(vrm.scene);
-    renderer?.dispose();
-    renderer = null;
+    try {
+      cancelAnimationFrame(raf);
+      resizeObs?.disconnect();
+      if (cursorPoll) clearInterval(cursorPoll);
+      if (noteTimer) clearInterval(noteTimer);
+      if (dreamTimer) clearInterval(dreamTimer);
+      if (vrm) {
+        try { VRMUtils.deepDispose(vrm.scene); } catch {}
+      }
+      renderer?.dispose();
+      renderer = null;
+    } catch (cleanupErr) {
+      console.warn('[Vrm3D] Cleanup error:', cleanupErr);
+    }
   });
 </script>
 
@@ -482,7 +514,6 @@
     bind:this={host}
     role="button"
     tabindex="0"
-    title="Click her head for a headpat, poke her body, drag to spin her, scroll to zoom. Hunger: {Math.round(hunger)}%, Energy: {Math.round(energy)}%"
     on:keydown={onKey}
   >
     <canvas
@@ -647,11 +678,11 @@
   }
 
   .tools-3d {
+    display: none !important;
     position: absolute;
     top: 2px;
     left: 50%;
     transform: translateX(-50%);
-    display: flex;
     gap: 3px;
     white-space: nowrap;
     opacity: 0;

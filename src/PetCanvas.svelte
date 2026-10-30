@@ -137,7 +137,6 @@
     on:keydown={handleKey}
     role="button"
     tabindex="0"
-    title="Click to pet {name}! Drag to move. Hunger: {Math.round(hunger)}%, Energy: {Math.round(energy)}%"
   >
     <!-- Outer Glow Wave Ring when listening -->
     {#if isListening}

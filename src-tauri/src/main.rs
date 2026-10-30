@@ -350,6 +350,29 @@ fn decode_bing_url(raw_url: &str) -> String {
     raw_url.to_string()
 }
 
+fn is_result_relevant(query: &str, title: &str, snippet: &str) -> bool {
+    let q_lower = query.to_lowercase();
+    let text = format!("{} {}", title, snippet).to_lowercase();
+
+    let stop_words: std::collections::HashSet<&str> = [
+        "the", "a", "an", "is", "are", "was", "were", "in", "on", "at", "for", "to", "of",
+        "and", "or", "from", "with", "by", "what", "where", "who", "when", "how", "find",
+        "search", "me", "some", "can", "you", "please", "help", "about", "di", "yang",
+        "dan", "ke", "dari", "ini", "itu", "ada", "untuk", "pada", "adalah"
+    ].iter().cloned().collect();
+
+    let tokens: Vec<&str> = q_lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| t.len() >= 3 && !stop_words.contains(t))
+        .collect();
+
+    if tokens.is_empty() {
+        return true;
+    }
+
+    tokens.iter().any(|&token| text.contains(token))
+}
+
 fn search_bing_html(query: &str, max_results: usize) -> Result<Vec<SearchResultItem>, String> {
     let encoded_query = url::form_urlencoded::byte_serialize(query.as_bytes()).collect::<String>();
     let url = format!("https://www.bing.com/search?q={}&setlang=en", encoded_query);
@@ -397,9 +420,10 @@ fn search_bing_html(query: &str, max_results: usize) -> Result<Vec<SearchResultI
                 "".to_string()
             };
 
-            if !clean_title.trim().is_empty() {
+            let t_trim = clean_title.trim();
+            if !t_trim.is_empty() && is_result_relevant(query, t_trim, &clean_snippet) {
                 results.push(SearchResultItem {
-                    title: clean_title.trim().to_string(),
+                    title: t_trim.to_string(),
                     url: clean_link,
                     snippet: clean_snippet.trim().to_string(),
                 });
@@ -408,6 +432,221 @@ fn search_bing_html(query: &str, max_results: usize) -> Result<Vec<SearchResultI
     }
 
     Ok(results)
+}
+
+fn search_google_news(query: &str, max_results: usize) -> Vec<SearchResultItem> {
+    let re_clean = regex::Regex::new(r"(?i)^(?:find|search|look up|show me|tell me|can you find)\s+").unwrap();
+    let clean_q = re_clean.replace(query.trim(), "").to_string();
+
+    let mut queries_to_try = vec![clean_q.clone()];
+    let re_adj = regex::Regex::new(r"(?i)\b(fancy|best|top|recommended|good)\b").unwrap();
+    let alt = re_adj.replace_all(&clean_q, "").to_string();
+    let re_spaces = regex::Regex::new(r"\s+").unwrap();
+    let alt_clean = re_spaces.replace_all(&alt, " ").trim().to_string();
+    if !alt_clean.is_empty() && !alt_clean.eq_ignore_ascii_case(&clean_q) {
+        queries_to_try.push(alt_clean);
+    }
+
+    let re_item = regex::Regex::new(r"(?is)<item>([\s\S]*?)</item>").unwrap();
+    let re_title = regex::Regex::new(r"(?is)<title>([\s\S]*?)</title>").unwrap();
+    let re_link = regex::Regex::new(r"(?is)<link>([\s\S]*?)</link>").unwrap();
+    let re_pubdate = regex::Regex::new(r"(?is)<pubDate>([\s\S]*?)</pubDate>").unwrap();
+    let re_desc = regex::Regex::new(r"(?is)<description>([\s\S]*?)</description>").unwrap();
+    let re_strip = regex::Regex::new(r"<[^>]+>").unwrap();
+
+    let mut results = Vec::new();
+    let mut seen_titles = std::collections::HashSet::new();
+
+    for q_try in queries_to_try {
+        let locales = [("en-US", "US", "US:en"), ("id", "ID", "ID:id")];
+        for (hl, gl, ceid) in locales {
+            let encoded = url::form_urlencoded::byte_serialize(q_try.as_bytes()).collect::<String>();
+            let url = format!(
+                "https://news.google.com/rss/search?q={}&hl={}&gl={}&ceid={}",
+                encoded, hl, gl, ceid
+            );
+
+            let output = std::process::Command::new("curl")
+                .arg("-s")
+                .arg("-L")
+                .arg("--max-time")
+                .arg("5")
+                .arg("-A")
+                .arg("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36")
+                .arg(&url)
+                .output();
+
+            if let Ok(out) = output {
+                if out.status.success() {
+                    let xml = String::from_utf8_lossy(&out.stdout).to_string();
+                    for cap in re_item.captures_iter(&xml) {
+                        let block = &cap[1];
+                        let title_raw = re_title.captures(block).and_then(|c| c.get(1)).map(|m| m.as_str().trim()).unwrap_or("");
+                        let link_raw = re_link.captures(block).and_then(|c| c.get(1)).map(|m| m.as_str().trim()).unwrap_or("");
+                        let date_raw = re_pubdate.captures(block).and_then(|c| c.get(1)).map(|m| m.as_str().trim()).unwrap_or("");
+                        let desc_raw = re_desc.captures(block).and_then(|c| c.get(1)).map(|m| m.as_str().trim()).unwrap_or("");
+
+                        let title = decode_html_entities(title_raw);
+                        let title_clean = re_strip.replace_all(&title, "").trim().to_string();
+
+                        if !title_clean.is_empty() && seen_titles.insert(title_clean.clone()) {
+                            let desc_decoded = decode_html_entities(desc_raw);
+                            let desc_clean = re_strip.replace_all(&desc_decoded, " ");
+                            let desc_final = re_spaces.replace_all(&desc_clean, " ").trim().to_string();
+
+                            let snippet = if !date_raw.is_empty() {
+                                format!("{} ({})", desc_final, date_raw)
+                            } else {
+                                desc_final
+                            };
+
+                            let truncated_snip = if snippet.chars().count() > 250 {
+                                snippet.chars().take(250).collect::<String>() + "..."
+                            } else {
+                                snippet
+                            };
+
+                            results.push(SearchResultItem {
+                                title: title_clean,
+                                url: link_raw.to_string(),
+                                snippet: truncated_snip,
+                            });
+
+                            if results.len() >= max_results {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if results.len() >= max_results {
+                break;
+            }
+        }
+
+        if results.len() >= max_results {
+            break;
+        }
+    }
+
+    results
+}
+
+fn search_osm_places(query: &str, max_results: usize) -> Vec<SearchResultItem> {
+    let re_clean = regex::Regex::new(r"(?i)^(?:find|search|recommend|look up)\s+").unwrap();
+    let s1 = re_clean.replace(query.trim(), "").to_string();
+    let re_adj = regex::Regex::new(r"(?i)\b(fancy|best|top|fine dining)\b").unwrap();
+    let s2 = re_adj.replace_all(&s1, "").to_string();
+    let re_spaces = regex::Regex::new(r"\s+").unwrap();
+    let clean = re_spaces.replace_all(&s2, " ").trim().to_string();
+
+    if clean.is_empty() {
+        return vec![];
+    }
+
+    let encoded = url::form_urlencoded::byte_serialize(clean.as_bytes()).collect::<String>();
+    let url = format!(
+        "https://nominatim.openstreetmap.org/search?q={}&format=json&limit={}",
+        encoded, max_results
+    );
+
+    let output = std::process::Command::new("curl")
+        .arg("-s")
+        .arg("-L")
+        .arg("--max-time")
+        .arg("5")
+        .arg("-A")
+        .arg("MochiDesktopCompanion/1.0")
+        .arg(&url)
+        .output();
+
+    let mut results = Vec::new();
+    if let Ok(out) = output {
+        if out.status.success() {
+            if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+                if let Some(items) = val.as_array() {
+                    for it in items {
+                        let dname = it.get("display_name").and_then(|v| v.as_str()).unwrap_or("");
+                        let name = it.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                        let t = it.get("type").and_then(|v| v.as_str()).unwrap_or("place");
+                        let lat = it.get("lat").and_then(|v| v.as_str()).unwrap_or("");
+                        let lon = it.get("lon").and_then(|v| v.as_str()).unwrap_or("");
+                        let title = if !name.is_empty() {
+                            format!("{} ({})", name, t)
+                        } else {
+                            format!("{} ({})", clean, t)
+                        };
+                        let map_url = format!("https://www.openstreetmap.org/?mlat={}&mlon={}", lat, lon);
+                        results.push(SearchResultItem {
+                            title,
+                            url: map_url,
+                            snippet: format!("Venue / Location: {}", dname),
+                        });
+                        if results.len() >= max_results {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    results
+}
+
+fn search_wikipedia_fulltext(query: &str, max_results: usize) -> Vec<SearchResultItem> {
+    let encoded = url::form_urlencoded::byte_serialize(query.as_bytes()).collect::<String>();
+    let url = format!(
+        "https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch={}&utf8=&format=json&srlimit={}",
+        encoded, max_results
+    );
+
+    let output = std::process::Command::new("curl")
+        .arg("-s")
+        .arg("-L")
+        .arg("--max-time")
+        .arg("6")
+        .arg("-A")
+        .arg("MochiDesktopCompanion/1.0")
+        .arg(&url)
+        .output();
+
+    let re_strip = regex::Regex::new(r"<[^>]+>").unwrap();
+    let mut results = Vec::new();
+
+    if let Ok(out) = output {
+        if out.status.success() {
+            if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+                if let Some(hits) = val.pointer("/query/search").and_then(|v| v.as_array()) {
+                    for hit in hits {
+                        let t = hit.get("title").and_then(|v| v.as_str()).unwrap_or("");
+                        let s_raw = hit.get("snippet").and_then(|v| v.as_str()).unwrap_or("");
+                        let s_dec = decode_html_entities(s_raw);
+                        let s_clean = re_strip.replace_all(&s_dec, "").trim().to_string();
+
+                        if !t.is_empty() {
+                            let slug = t.replace(' ', "_");
+                            let wiki_url = format!(
+                                "https://en.wikipedia.org/wiki/{}",
+                                url::form_urlencoded::byte_serialize(slug.as_bytes()).collect::<String>()
+                            );
+                            results.push(SearchResultItem {
+                                title: t.to_string(),
+                                url: wiki_url,
+                                snippet: s_clean,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if results.is_empty() {
+        return search_wikipedia(query, max_results);
+    }
+
+    results
 }
 
 fn check_weather(city: &str) -> Option<SearchResultItem> {
@@ -545,10 +784,12 @@ async fn web_search(
 
     // 1. Weather check if query is weather-related
     let q_lower = q_clean.to_lowercase();
-    if q_lower.starts_with("weather in ") || q_lower.starts_with("weather ") {
+    if q_lower.starts_with("weather in ") || q_lower.starts_with("weather ") || q_lower.starts_with("cuaca di ") || q_lower.starts_with("cuaca ") {
         let city = q_clean
             .trim_start_matches("weather in ")
             .trim_start_matches("weather ")
+            .trim_start_matches("cuaca di ")
+            .trim_start_matches("cuaca ")
             .trim();
         if let Some(w_item) = check_weather(city) {
             return Ok(SearchResponse {
@@ -574,9 +815,9 @@ async fn web_search(
         }
     }
 
-    // 3. If engine explicitly requested wikipedia
+    // 3. Explicit engine requests
     if engine.as_deref() == Some("wikipedia") {
-        let wiki_items = search_wikipedia(q_clean, limit);
+        let wiki_items = search_wikipedia_fulltext(q_clean, limit);
         return Ok(SearchResponse {
             query: query.clone(),
             results: wiki_items,
@@ -584,23 +825,106 @@ async fn web_search(
         });
     }
 
-    // 4. Default: Bing search
-    let bing_res = search_bing_html(q_clean, limit);
-    if let Ok(results) = bing_res {
-        if !results.is_empty() {
+    if engine.as_deref() == Some("google_news") || engine.as_deref() == Some("news") {
+        let news_items = search_google_news(q_clean, limit);
+        return Ok(SearchResponse {
+            query: query.clone(),
+            results: news_items,
+            source: "google_news".to_string(),
+        });
+    }
+
+    if engine.as_deref() == Some("bing") {
+        if let Ok(b_results) = search_bing_html(q_clean, limit) {
+            if !b_results.is_empty() {
+                return Ok(SearchResponse {
+                    query: query.clone(),
+                    results: b_results,
+                    source: "bing".to_string(),
+                });
+            }
+        }
+    }
+
+    // 4. Smart Auto Engine:
+    // A. News, latest events, releases, cars, updates
+    let is_news_query = [
+        "latest", "news", "released", "release", "launch", "launched", "today", "yesterday",
+        "update", "berita", "terbaru", "rilis", "mobil", "car", "honda", "toyota", "presiden",
+        "politik", "harga", "market", "sport", "score", "game", "match"
+    ].iter().any(|&k| q_lower.contains(k));
+
+    if is_news_query {
+        let news = search_google_news(q_clean, limit);
+        if !news.is_empty() {
             return Ok(SearchResponse {
                 query: query.clone(),
-                results,
+                results: news,
+                source: "google_news".to_string(),
+            });
+        }
+    }
+
+    // B. Dining, restaurants, food, cafes, places, hotels
+    let is_places_query = [
+        "restaurant", "resto", "makan", "cafe", "kafe", "food", "hotel", "wisata",
+        "kuliner", "dining", "place", "tempat", "bogor", "jakarta", "bandung", "bali"
+    ].iter().any(|&k| q_lower.contains(k));
+
+    if is_places_query {
+        let news_places = search_google_news(q_clean, limit);
+        let osm_places = search_osm_places(q_clean, limit);
+        let mut combined = news_places;
+        for p in osm_places {
+            if combined.len() < limit {
+                combined.push(p);
+            }
+        }
+        if !combined.is_empty() {
+            return Ok(SearchResponse {
+                query: query.clone(),
+                results: combined,
+                source: "places_and_news".to_string(),
+            });
+        }
+    }
+
+    // C. Try Google News first for general fresh web inquiries
+    let g_news = search_google_news(q_clean, limit);
+    if !g_news.is_empty() {
+        return Ok(SearchResponse {
+            query: query.clone(),
+            results: g_news,
+            source: "google_news".to_string(),
+        });
+    }
+
+    // D. Try Bing Search (verified with relevance filter)
+    if let Ok(bing_results) = search_bing_html(q_clean, limit) {
+        if !bing_results.is_empty() {
+            return Ok(SearchResponse {
+                query: query.clone(),
+                results: bing_results,
                 source: "bing".to_string(),
             });
         }
     }
 
-    // 5. Fallback to Wikipedia search if Bing returned 0 results
-    let wiki_items = search_wikipedia(q_clean, limit);
+    // E. Wikipedia full-text search fallback
+    let wiki_items = search_wikipedia_fulltext(q_clean, limit);
+    if !wiki_items.is_empty() {
+        return Ok(SearchResponse {
+            query: query.clone(),
+            results: wiki_items,
+            source: "wikipedia".to_string(),
+        });
+    }
+
+    // F. Final fallback
+    let wiki_basic = search_wikipedia(q_clean, limit);
     Ok(SearchResponse {
         query: query.clone(),
-        results: wiki_items,
+        results: wiki_basic,
         source: "wikipedia_fallback".to_string(),
     })
 }
@@ -680,6 +1004,58 @@ async fn start_idle_watcher(app: tauri::AppHandle, threshold_seconds: u64) {
     });
 }
 
+#[tauri::command]
+async fn capture_screen(interactive: Option<bool>) -> Result<String, String> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::process::Command;
+        use base64::Engine;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        let tmp_path = format!("/tmp/mochi_cap_{}.jpg", ts);
+
+        let mut cmd = Command::new("screencapture");
+        cmd.arg("-x").arg("-t").arg("jpg");
+
+        if interactive.unwrap_or(false) {
+            // Interactive mouse selection mode (crosshair)
+            cmd.arg("-i");
+        } else {
+            // Main display screenshot
+            cmd.arg("-m");
+        }
+        cmd.arg(&tmp_path);
+
+        let output = cmd.output().map_err(|e| format!("Failed to run screencapture: {}", e))?;
+        if !output.status.success() {
+            let err_msg = String::from_utf8_lossy(&output.stderr);
+            return Err(format!("Screenshot capture failed: {}", err_msg));
+        }
+
+        if !std::path::Path::new(&tmp_path).exists() {
+            return Err("Screenshot was cancelled".to_string());
+        }
+
+        let bytes = std::fs::read(&tmp_path).map_err(|e| format!("Failed to read capture: {}", e))?;
+        let _ = std::fs::remove_file(&tmp_path);
+
+        if bytes.is_empty() {
+            return Err("Captured screenshot is empty".to_string());
+        }
+
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        Ok(format!("data:image/jpeg;base64,{}", b64))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err("Screen capture is currently supported on macOS".to_string())
+    }
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
@@ -752,7 +1128,8 @@ fn main() {
             lm_studio_models,
             lm_studio_chat,
             web_search,
-            web_fetch
+            web_fetch,
+            capture_screen
         ])
         .run(tauri::generate_context!())
         .expect("error running tauri app");

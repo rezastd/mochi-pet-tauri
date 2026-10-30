@@ -25,17 +25,24 @@ export function safeUserName(userName: string, petName: string): string {
 export function fixSelfAddressing(text: string, petName: string, userName: string): string {
   if (!text || !petName) return text;
   const targetUser = safeUserName(userName, petName);
-  const escapedPet = petName.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const names = new Set<string>();
+  if (petName.trim()) names.add(petName.trim());
+  names.add('Matcha');
+  names.add('Mochi');
+  const escapedNames = Array.from(names)
+    .sort((a, b) => b.length - a.length)
+    .map((n) => n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+    .join('|');
 
   // 1. "Hi Matcha", "Hello, Matcha", "Hey there Matcha", "Good morning Matcha"
   const greetRegex = new RegExp(
-    `\\b(hi|hello|hey|yo|hiya|howdy|morning|afternoon|evening|there|dear|welcome|greetings|thanks|thank you)(\\s+there)?,?\\s+${escapedPet}\\b`,
+    `\\b(hi|hello|hey|yo|hiya|howdy|morning|afternoon|evening|there|dear|welcome|greetings|thanks|thank you)(\\s+there)?,?\\s+(?:${escapedNames})\\b`,
     'gi'
   );
   let cleaned = text.replace(greetRegex, (_match, g1, g2) => `${g1}${g2 || ''} ${targetUser}`);
 
   // 2. Trailing ", Matcha!" or ", Matcha?"
-  const tailRegex = new RegExp(`,\\s*${escapedPet}(?=[!?.\\s]|$)`, 'gi');
+  const tailRegex = new RegExp(`,\\s*(?:${escapedNames})(?=[!?.\\s]|$)`, 'gi');
   cleaned = cleaned.replace(tailRegex, `, ${targetUser}`);
 
   return cleaned;
@@ -261,7 +268,7 @@ export async function queryLMStudioBackend(
     const { invoke } = await import('@tauri-apps/api/core');
     const sysPrompt =
       systemOverride ||
-      `Your name is ${petName}. You are a sweet, cute desktop companion for ${targetUser}. CRITICAL: Your name is ${petName}, and the human's name is ${targetUser}. When ${targetUser} says 'Hey ${petName}', greet them back as 'Hi ${targetUser}!' — NEVER call the human ${petName}! Reply in 1 short, cheerful sentence. When ${targetUser} asks to find places, restaurants, news, facts, or questions needing web knowledge, output: [ACTION: web_search {"query": "<search query>"}].`;
+      `Your name is ${petName}. You are a sweet, cute desktop companion for ${targetUser}. CRITICAL: Your name is ${petName}, and the human's name is ${targetUser}. When ${targetUser} says 'Hey ${petName}', greet them back as 'Hi ${targetUser}!' — NEVER call the human ${petName}! Reply in 1 short, cheerful sentence. When ${targetUser} asks to find places, restaurants, news, facts, or questions needing web knowledge, output: [ACTION: web_search {"query": "<search query>"}]. When ${targetUser} asks you to look at, inspect, or see what is on their screen, desktop, or check an error or code, output: [ACTION: capture_screen {"autoAnalyze": true, "prompt": "${prompt}"}].`;
 
     const payload = {
       model: cfg.model,
@@ -292,19 +299,100 @@ export async function queryLMStudioBackend(
         targetUser
       );
       const prefix = cfg.mode === 'api' ? 'API' : 'LM Studio';
+    return {
+      ok: true,
+      text: cleaned,
+      model: `${prefix} (${data.model || cfg.model})`,
+    };
+  }
+} catch (e) {
+  console.warn('Model query error:', e);
+}
+
+return {
+  ok: false,
+  text: '',
+  model: 'offline',
+};
+}
+
+export async function queryVisionBackend(
+  prompt: string,
+  imageBase64: string,
+  petName: string,
+  userName: string,
+  options?: ModelQueryOptions
+): Promise<{ ok: boolean; text: string; model: string }> {
+  const cfg = resolveModelConfig(options);
+  const targetUser = safeUserName(userName, petName);
+
+  const performVisionRequest = async (currentCfg: ReturnType<typeof resolveModelConfig>) => {
+    const { invoke } = await import('@tauri-apps/api/core');
+    const sysPrompt = `Your name is ${petName}. You are a sweet, intelligent desktop companion for ${targetUser}. You are inspecting an image or screenshot sent by ${targetUser}. Analyze what you see clearly, highlight any bugs, errors, text, or key details, and give sweet, constructive advice. Keep your response concise (2 to 3 sentences max) so it can be spoken out loud.`;
+
+    const userContent = [
+      { type: 'text', text: prompt || 'What do you see on my screen? Explain any errors or details.' },
+      { type: 'image_url', image_url: { url: imageBase64 } },
+    ];
+
+    const payload = {
+      model: currentCfg.model,
+      messages: [
+        { role: 'system', content: sysPrompt },
+        { role: 'user', content: userContent },
+      ],
+      max_tokens: 220,
+      temperature: 0.5,
+    };
+
+    const raw = await invoke<string>('lm_studio_chat', {
+      payloadJson: JSON.stringify(payload),
+      baseUrl: currentCfg.baseUrl,
+      apiKey: currentCfg.apiKey || null,
+    });
+    const data = JSON.parse(raw);
+    const content = data.choices?.[0]?.message?.content?.trim() || '';
+    if (content) {
+      const cleaned = fixSelfAddressing(
+        content.replace(/\[(?:ACTION|[A-Z_]+):?[\s\S]*?\]/gi, '').trim(),
+        petName,
+        targetUser
+      );
+      const prefix = currentCfg.mode === 'api' ? 'Vision' : 'LM Studio Vision';
       return {
         ok: true,
         text: cleaned,
-        model: `${prefix} (${data.model || cfg.model})`,
+        model: `${prefix} (${data.model || currentCfg.model})`,
       };
     }
-  } catch (e) {
-    console.warn('Model query error:', e);
+    return null;
+  };
+
+  try {
+    const res = await performVisionRequest(cfg);
+    if (res) return res;
+  } catch (err) {
+    console.warn('Primary vision query error:', err);
+  }
+
+  // Fallback: If local mode failed (e.g. non-vision model loaded in LM Studio) and an API key is configured, try API mode!
+  if (cfg.mode === 'local') {
+    const p = profileStore.getSnapshot();
+    if (p.apiKey && p.apiKey.trim().length > 0) {
+      try {
+        console.log('[Vision] Local model failed; falling back to configured API vision model...');
+        const apiCfg = resolveModelConfig({ mode: 'api' });
+        const res = await performVisionRequest(apiCfg);
+        if (res) return res;
+      } catch (e) {
+        console.warn('[Vision] API fallback error:', e);
+      }
+    }
   }
 
   return {
     ok: false,
-    text: '',
+    text: `I couldn't analyze the screen right now. If using LM Studio, please ensure a vision model (like Qwen2-VL or Llama-3.2-Vision) is loaded, or configure an API key in Settings! 📸`,
     model: 'offline',
   };
 }
