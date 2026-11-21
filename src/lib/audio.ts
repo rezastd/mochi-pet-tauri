@@ -92,21 +92,26 @@ function selectWebFallbackProfile(voiceId: string): {
   rate: number;
 } {
   const voices = loadSystemVoices();
-  const findByName = (sub: string) =>
-    voices.find((v) => v.name.toLowerCase().includes(sub.toLowerCase())) || null;
+  const findFirstByName = (...subs: string[]): SpeechSynthesisVoice | null => {
+    for (const sub of subs) {
+      const match = voices.find((v) => v.name.toLowerCase().includes(sub.toLowerCase()));
+      if (match) return match;
+    }
+    return null;
+  };
 
   switch (voiceId) {
     case 'Maisie':
-      return { voice: findByName('moira') || findByName('samantha'), pitch: 1.32, rate: 1.04 };
+      return { voice: findFirstByName('moira', 'samantha', 'zira'), pitch: 1.32, rate: 1.04 };
     case 'Ava':
-      return { voice: findByName('samantha') || findByName('karen'), pitch: 1.25, rate: 1.05 };
+      return { voice: findFirstByName('eva', 'samantha', 'karen', 'zira'), pitch: 1.25, rate: 1.05 };
     case 'Aria':
-      return { voice: findByName('karen') || findByName('samantha'), pitch: 1.35, rate: 1.08 };
+      return { voice: findFirstByName('aria', 'karen', 'samantha', 'zira'), pitch: 1.35, rate: 1.08 };
     case 'Jenny':
-      return { voice: findByName('tessa') || findByName('samantha'), pitch: 1.16, rate: 1.0 };
+      return { voice: findFirstByName('jenny', 'tessa', 'samantha', 'zira'), pitch: 1.16, rate: 1.0 };
     case 'Ana':
     default:
-      return { voice: findByName('samantha') || voices[0] || null, pitch: 1.42, rate: 1.06 };
+      return { voice: findFirstByName('ana', 'zira', 'samantha') || voices[0] || null, pitch: 1.42, rate: 1.06 };
   }
 }
 

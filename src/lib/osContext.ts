@@ -42,6 +42,11 @@ const CODE_NAMES = [
   'rustrover',
   'android studio',
   'antigravity',
+  'powershell',
+  'pwsh',
+  'windowsterminal',
+  'cmd',
+  'devenv',
 ];
 
 const WORK_NAMES = [
@@ -59,6 +64,10 @@ const WORK_NAMES = [
   'keynote',
   'numbers',
   'zoom',
+  'winword',
+  'excel',
+  'powerpnt',
+  'outlook',
 ];
 
 const BROWSER_NAMES = [

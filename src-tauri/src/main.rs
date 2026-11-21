@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, TrayIconBuilder, TrayIconEvent},
@@ -7,6 +9,17 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut};
 use device_query::{DeviceQuery, DeviceState};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, Duration};
+
+fn new_hidden_command(program: &str) -> std::process::Command {
+    let mut cmd = std::process::Command::new(program);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
 
 #[derive(Clone, serde::Serialize)]
 struct IdleEvent {
@@ -166,6 +179,7 @@ fn register_speech_child(child: std::process::Child) {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn get_app_temp_dir() -> std::path::PathBuf {
     let dir = std::env::temp_dir().join("mochi_pet");
     let _ = std::fs::create_dir_all(&dir);
@@ -243,12 +257,41 @@ fn speak_macos_native(text: String, voice: Option<String>, _rate: Option<u32>) -
             }
         });
     }
+    #[cfg(target_os = "windows")]
+    {
+        let v_key = voice.unwrap_or_else(|| "Ana".to_string());
+        let sapi_rate = match v_key.as_str() {
+            "Aria" => "2",
+            "Maisie" | "Ava" | "Jenny" | "Ana" => "1",
+            _ => "1",
+        };
+
+        stop_tracked_speech();
+
+        let ps_script = concat!(
+            "Add-Type -AssemblyName System.Speech; ",
+            "$synth = New-Object System.Speech.Synthesis.SpeechSynthesizer; ",
+            "$v = $synth.GetInstalledVoices() | Where-Object { $_.Enabled -and $_.VoiceInfo.Culture.Name -like 'en*' -and ($_.VoiceInfo.Name -like '*Zira*' -or $_.VoiceInfo.Gender -eq 'Female') } | Select-Object -First 1; ",
+            "if ($v) { $synth.SelectVoice($v.VoiceInfo.Name) }; ",
+            "$synth.Rate = [int]$env:MOCHI_TTS_RATE; ",
+            "$synth.Speak($env:MOCHI_TTS_TEXT); ",
+            "$synth.Dispose()"
+        );
+
+        let mut cmd = new_hidden_command("powershell");
+        cmd.args(["-NoProfile", "-NonInteractive", "-Command", ps_script])
+            .env("MOCHI_TTS_TEXT", &text)
+            .env("MOCHI_TTS_RATE", sapi_rate);
+
+        let child = cmd.spawn().map_err(|e| format!("Failed to start Windows TTS: {}", e))?;
+        register_speech_child(child);
+    }
     Ok(())
 }
 
 #[tauri::command]
 fn stop_macos_native() -> Result<(), String> {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     {
         stop_tracked_speech();
     }
@@ -277,7 +320,7 @@ async fn lm_studio_models(base_url: Option<String>) -> Result<String, String> {
     let url = format!("{}/models", raw_base.trim_end_matches('/'));
 
     tokio::task::spawn_blocking(move || {
-        let output = std::process::Command::new("curl")
+        let output = new_hidden_command("curl")
             .arg("-s")
             .arg("--proto")
             .arg("=http,https")
@@ -320,7 +363,7 @@ async fn lm_studio_chat(
         use std::io::Write;
         use std::process::Stdio;
 
-        let mut cmd = std::process::Command::new("curl");
+        let mut cmd = new_hidden_command("curl");
         cmd.arg("-s")
             .arg("--proto")
             .arg("=http,https")
@@ -521,7 +564,7 @@ fn search_bing_html(query: &str, max_results: usize) -> Result<Vec<SearchResultI
     let encoded_query = url::form_urlencoded::byte_serialize(query.as_bytes()).collect::<String>();
     let url = format!("https://www.bing.com/search?q={}&setlang=en", encoded_query);
 
-    let output = std::process::Command::new("curl")
+    let output = new_hidden_command("curl")
         .arg("-s")
         .arg("-L")
         .arg("--proto")
@@ -613,7 +656,7 @@ fn search_google_news(query: &str, max_results: usize) -> Vec<SearchResultItem> 
                 encoded, hl, gl, ceid
             );
 
-            let output = std::process::Command::new("curl")
+            let output = new_hidden_command("curl")
                 .arg("-s")
                 .arg("-L")
                 .arg("--proto")
@@ -701,7 +744,7 @@ fn search_osm_places(query: &str, max_results: usize) -> Vec<SearchResultItem> {
         encoded, max_results
     );
 
-    let output = std::process::Command::new("curl")
+    let output = new_hidden_command("curl")
         .arg("-s")
         .arg("-L")
         .arg("--proto")
@@ -754,7 +797,7 @@ fn search_wikipedia_fulltext(query: &str, max_results: usize) -> Vec<SearchResul
         encoded, max_results
     );
 
-    let output = std::process::Command::new("curl")
+    let output = new_hidden_command("curl")
         .arg("-s")
         .arg("-L")
         .arg("--proto")
@@ -812,7 +855,7 @@ fn check_weather(city: &str) -> Option<SearchResultItem> {
     }
     let encoded = url::form_urlencoded::byte_serialize(clean_city.as_bytes()).collect::<String>();
     let url = format!("https://wttr.in/{}?format=%l:+%C+%t+(Humidity:+%h,+Wind:+%w)", encoded);
-    let output = std::process::Command::new("curl")
+    let output = new_hidden_command("curl")
         .arg("-s")
         .arg("-L")
         .arg("--proto")
@@ -842,7 +885,7 @@ fn search_wikipedia(query: &str, max_results: usize) -> Vec<SearchResultItem> {
         "https://en.wikipedia.org/w/api.php?action=opensearch&search={}&limit={}&namespace=0&format=json",
         encoded, max_results
     );
-    let output = std::process::Command::new("curl")
+    let output = new_hidden_command("curl")
         .arg("-s")
         .arg("-L")
         .arg("--proto")
@@ -894,7 +937,7 @@ fn search_tavily(api_key: &str, query: &str, max_results: usize) -> Result<Vec<S
     });
     let payload_str = payload.to_string();
 
-    let output = std::process::Command::new("curl")
+    let output = new_hidden_command("curl")
         .arg("-s")
         .arg("-X")
         .arg("POST")
@@ -1133,7 +1176,7 @@ async fn web_fetch(
     let url_str = parsed.to_string();
 
     tokio::task::spawn_blocking(move || {
-        let output = std::process::Command::new("curl")
+        let output = new_hidden_command("curl")
             .arg("-s")
             .arg("-L")
             .arg("--proto")
@@ -1208,6 +1251,242 @@ async fn start_idle_watcher(app: tauri::AppHandle, threshold_seconds: u64) {
     });
 }
 
+#[cfg(target_os = "windows")]
+mod win_screen_capture {
+    use core::ffi::c_void;
+
+    const SM_CXSCREEN: i32 = 0;
+    const SM_CYSCREEN: i32 = 1;
+    const SRCCOPY: u32 = 0x00CC0020;
+    const DIB_RGB_COLORS: u32 = 0;
+    const BI_RGB: u32 = 0;
+
+    #[repr(C)]
+    struct BitmapInfoHeader {
+        bi_size: u32,
+        bi_width: i32,
+        bi_height: i32,
+        bi_planes: u16,
+        bi_bit_count: u16,
+        bi_compression: u32,
+        bi_size_image: u32,
+        bi_x_pels_per_meter: i32,
+        bi_y_pels_per_meter: i32,
+        bi_clr_used: u32,
+        bi_clr_important: u32,
+    }
+
+    #[repr(C)]
+    struct BitmapInfo {
+        bmi_header: BitmapInfoHeader,
+        bmi_colors: [u32; 1],
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn SetProcessDPIAware() -> i32;
+        fn GetSystemMetrics(n_index: i32) -> i32;
+        fn GetDC(hwnd: *mut c_void) -> *mut c_void;
+        fn ReleaseDC(hwnd: *mut c_void, hdc: *mut c_void) -> i32;
+    }
+
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn CreateCompatibleDC(hdc: *mut c_void) -> *mut c_void;
+        fn CreateCompatibleBitmap(hdc: *mut c_void, cx: i32, cy: i32) -> *mut c_void;
+        fn SelectObject(hdc: *mut c_void, h: *mut c_void) -> *mut c_void;
+        fn BitBlt(
+            hdc: *mut c_void,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            hdc_src: *mut c_void,
+            x1: i32,
+            y1: i32,
+            rop: u32,
+        ) -> i32;
+        fn GetDIBits(
+            hdc: *mut c_void,
+            hbm: *mut c_void,
+            start: u32,
+            c_lines: u32,
+            lpv_bits: *mut c_void,
+            lpbmi: *mut BitmapInfo,
+            usage: u32,
+        ) -> i32;
+        fn DeleteObject(ho: *mut c_void) -> i32;
+        fn DeleteDC(hdc: *mut c_void) -> i32;
+    }
+
+    struct ScreenDcGuard(*mut c_void);
+    impl Drop for ScreenDcGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { ReleaseDC(core::ptr::null_mut(), self.0) };
+            }
+        }
+    }
+
+    struct MemDcGuard(*mut c_void);
+    impl Drop for MemDcGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { DeleteDC(self.0) };
+            }
+        }
+    }
+
+    struct BitmapGuard(*mut c_void);
+    impl Drop for BitmapGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { DeleteObject(self.0) };
+            }
+        }
+    }
+
+    pub fn capture_primary_screen_jpeg() -> Result<Vec<u8>, String> {
+        unsafe { SetProcessDPIAware() };
+
+        let width = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+        let height = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+        if width <= 0 || height <= 0 {
+            return Err("Invalid primary screen dimensions".to_string());
+        }
+
+        let screen_dc = ScreenDcGuard(unsafe { GetDC(core::ptr::null_mut()) });
+        if screen_dc.0.is_null() {
+            return Err("GetDC failed".to_string());
+        }
+
+        let mem_dc = MemDcGuard(unsafe { CreateCompatibleDC(screen_dc.0) });
+        if mem_dc.0.is_null() {
+            return Err("CreateCompatibleDC failed".to_string());
+        }
+
+        let bitmap = BitmapGuard(unsafe { CreateCompatibleBitmap(screen_dc.0, width, height) });
+        if bitmap.0.is_null() {
+            return Err("CreateCompatibleBitmap failed".to_string());
+        }
+
+        let old_obj = unsafe { SelectObject(mem_dc.0, bitmap.0) };
+        if old_obj.is_null() {
+            return Err("SelectObject failed".to_string());
+        }
+
+        let blt_ok = unsafe {
+            BitBlt(
+                mem_dc.0,
+                0,
+                0,
+                width,
+                height,
+                screen_dc.0,
+                0,
+                0,
+                SRCCOPY,
+            )
+        };
+        let blt_err = if blt_ok == 0 {
+            Some(std::io::Error::last_os_error())
+        } else {
+            None
+        };
+        // Deselect bitmap before calling GetDIBits (required by Win32 GetDIBits contract).
+        unsafe { SelectObject(mem_dc.0, old_obj) };
+
+        if let Some(os_err) = blt_err {
+            return Err(format!(
+                "BitBlt screen capture failed ({}x{}): {}",
+                width, height, os_err
+            ));
+        }
+
+        let mut bmi = BitmapInfo {
+            bmi_header: BitmapInfoHeader {
+                bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+                bi_width: width,
+                bi_height: -height, // Top-down DIB
+                bi_planes: 1,
+                bi_bit_count: 32,
+                bi_compression: BI_RGB,
+                bi_size_image: 0,
+                bi_x_pels_per_meter: 0,
+                bi_y_pels_per_meter: 0,
+                bi_clr_used: 0,
+                bi_clr_important: 0,
+            },
+            bmi_colors: [0],
+        };
+
+        let pixel_count = (width as usize) * (height as usize);
+        let mut bgra = vec![0u8; pixel_count * 4];
+        let lines = unsafe {
+            GetDIBits(
+                mem_dc.0,
+                bitmap.0,
+                0,
+                height as u32,
+                bgra.as_mut_ptr() as *mut c_void,
+                &mut bmi,
+                DIB_RGB_COLORS,
+            )
+        };
+        if lines == 0 {
+            return Err("GetDIBits failed".to_string());
+        }
+
+        encode_bgra_to_jpeg(width as u32, height as u32, &bgra)
+    }
+
+    pub fn encode_bgra_to_jpeg(width: u32, height: u32, bgra: &[u8]) -> Result<Vec<u8>, String> {
+        if width == 0 || height == 0 {
+            return Err("Invalid image dimensions".to_string());
+        }
+        let expected_len = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| "Image dimensions overflow".to_string())?;
+        if bgra.len() != expected_len {
+            return Err("BGRA buffer length mismatch".to_string());
+        }
+
+        let mut rgb = Vec::with_capacity((width as usize) * (height as usize) * 3);
+        for chunk in bgra.chunks_exact(4) {
+            rgb.push(chunk[2]);
+            rgb.push(chunk[1]);
+            rgb.push(chunk[0]);
+        }
+
+        let img = image::RgbImage::from_raw(width, height, rgb)
+            .ok_or_else(|| "Failed to build RGB image from screen buffer".to_string())?;
+
+        let max_dim = width.max(height);
+        let final_img = if max_dim > 1280 {
+            let ratio = 1280.0 / (max_dim as f64);
+            let new_w = ((width as f64 * ratio).round() as u32).max(1);
+            let new_h = ((height as f64 * ratio).round() as u32).max(1);
+            image::imageops::resize(&img, new_w, new_h, image::imageops::FilterType::Triangle)
+        } else {
+            img
+        };
+
+        let mut jpeg_bytes = Vec::new();
+        let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg_bytes, 80);
+        encoder
+            .encode(
+                final_img.as_raw(),
+                final_img.width(),
+                final_img.height(),
+                image::ExtendedColorType::Rgb8,
+            )
+            .map_err(|e| format!("JPEG encoding failed: {}", e))?;
+
+        Ok(jpeg_bytes)
+    }
+}
+
 #[tauri::command]
 async fn capture_screen(interactive: Option<bool>) -> Result<String, String> {
     #[cfg(target_os = "macos")]
@@ -1272,9 +1551,24 @@ async fn capture_screen(interactive: Option<bool>) -> Result<String, String> {
         .await
         .map_err(|e| format!("Execution error: {}", e))?
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
     {
-        Err("Screen capture is currently supported on macOS".to_string())
+        let _ = interactive;
+        tokio::task::spawn_blocking(move || {
+            use base64::Engine;
+            let bytes = win_screen_capture::capture_primary_screen_jpeg()?;
+            if bytes.is_empty() {
+                return Err("Captured screenshot is empty".to_string());
+            }
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+            Ok(format!("data:image/jpeg;base64,{}", b64))
+        })
+        .await
+        .map_err(|e| format!("Execution error: {}", e))?
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        Err("Screen capture is currently supported on macOS and Windows".to_string())
     }
 }
 
@@ -1288,6 +1582,92 @@ pub struct ActiveAppInfo {
 pub struct ClipboardContent {
     pub text: String,
     pub length: usize,
+}
+
+#[cfg(target_os = "windows")]
+mod win_active_app {
+    use super::ActiveAppInfo;
+    use core::ffi::c_void;
+
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetForegroundWindow() -> *mut c_void;
+        fn GetWindowTextW(hwnd: *mut c_void, lp_string: *mut u16, n_max_count: i32) -> i32;
+        fn GetWindowThreadProcessId(hwnd: *mut c_void, lpdw_process_id: *mut u32) -> u32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(
+            dw_desired_access: u32,
+            b_inherit_handle: i32,
+            dw_process_id: u32,
+        ) -> *mut c_void;
+        fn QueryFullProcessImageNameW(
+            h_process: *mut c_void,
+            dw_flags: u32,
+            lp_exe_name: *mut u16,
+            lpdw_size: *mut u32,
+        ) -> i32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    pub fn get_active_app_windows() -> ActiveAppInfo {
+        let hwnd = unsafe { GetForegroundWindow() };
+        if hwnd.is_null() {
+            return ActiveAppInfo {
+                app_name: "Desktop".to_string(),
+                window_title: String::new(),
+            };
+        }
+
+        let mut title_buf = vec![0u16; 512];
+        let title_len =
+            unsafe { GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32) };
+        let window_title = if title_len > 0 {
+            String::from_utf16_lossy(&title_buf[..title_len as usize])
+                .trim()
+                .to_string()
+        } else {
+            String::new()
+        };
+
+        let mut pid: u32 = 0;
+        unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        let mut app_name = String::new();
+
+        if pid != 0 {
+            let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+            if !handle.is_null() {
+                let mut path_buf = vec![0u16; 1024];
+                let mut path_len = path_buf.len() as u32;
+                let ok = unsafe {
+                    QueryFullProcessImageNameW(handle, 0, path_buf.as_mut_ptr(), &mut path_len)
+                };
+                unsafe { CloseHandle(handle) };
+                if ok != 0 && path_len > 0 {
+                    let full_path = String::from_utf16_lossy(&path_buf[..path_len as usize]);
+                    if let Some(stem) = std::path::Path::new(&full_path)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                    {
+                        app_name = stem.trim().to_string();
+                    }
+                }
+            }
+        }
+
+        if app_name.is_empty() {
+            app_name = "Desktop".to_string();
+        }
+
+        ActiveAppInfo {
+            app_name,
+            window_title,
+        }
+    }
 }
 
 #[tauri::command]
@@ -1328,7 +1708,11 @@ async fn get_active_app() -> Result<ActiveAppInfo, String> {
                 window_title: String::new(),
             })
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
+        {
+            Ok(win_active_app::get_active_app_windows())
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
             Ok(ActiveAppInfo {
                 app_name: "Desktop".to_string(),
@@ -1356,7 +1740,7 @@ async fn read_clipboard() -> Result<ClipboardContent, String> {
         }
         #[cfg(target_os = "windows")]
         {
-            let output = std::process::Command::new("powershell")
+            let output = new_hidden_command("powershell")
                 .args(["-NoProfile", "-Command", "Get-Clipboard"])
                 .output();
             if let Ok(out) = output {
@@ -1408,7 +1792,7 @@ async fn write_clipboard(text: String) -> Result<bool, String> {
         #[cfg(target_os = "windows")]
         {
             use std::io::Write;
-            let mut child = std::process::Command::new("clip")
+            let mut child = new_hidden_command("clip")
                 .stdin(std::process::Stdio::piped())
                 .spawn()
                 .map_err(|e| e.to_string())?;
@@ -1602,5 +1986,38 @@ mod tests {
         assert!(read_res.is_ok());
         let content = read_res.unwrap();
         assert_eq!(content.text.trim(), test_payload);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn test_win_screen_capture_encode_and_resize() {
+        let width = 1920u32;
+        let height = 1080u32;
+        let mut bgra = Vec::with_capacity((width * height * 4) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                bgra.push(((x + y) % 256) as u8);
+                bgra.push((y % 256) as u8);
+                bgra.push((x % 256) as u8);
+                bgra.push(255);
+            }
+        }
+        let jpeg = win_screen_capture::encode_bgra_to_jpeg(width, height, &bgra)
+            .expect("JPEG encoding should succeed");
+        assert!(jpeg.starts_with(&[0xFF, 0xD8, 0xFF]));
+        let decoded = image::load_from_memory(&jpeg).expect("Encoded JPEG should decode");
+        assert_eq!(decoded.width(), 1280);
+        assert_eq!(decoded.height(), 720);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[ignore = "Requires an active interactive desktop display surface"]
+    #[tokio::test]
+    async fn test_capture_screen_windows() {
+        let res = capture_screen(Some(false)).await;
+        assert!(res.is_ok(), "capture_screen failed: {:?}", res.err());
+        let val = res.unwrap();
+        assert!(val.starts_with("data:image/jpeg;base64,"));
+        assert!(val.len() > 1000, "captured image unexpectedly small: {}", val.len());
     }
 }

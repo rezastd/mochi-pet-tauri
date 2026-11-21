@@ -37,6 +37,12 @@ function copyVadAssetsPlugin() {
 export default defineConfig({
   plugins: [copyVadAssetsPlugin(), svelte({ preprocess: vitePreprocess() })],
   clearScreen: false,
-  server: { port: 1420, strictPort: true },
+  server: {
+    port: 1420,
+    strictPort: true,
+    watch: {
+      ignored: ['**/src-tauri/**'],
+    },
+  },
   envPrefix: ["VITE_", "TAURI_"]
 });

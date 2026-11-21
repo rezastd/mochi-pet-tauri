@@ -18,6 +18,11 @@ import os
 import re
 import struct
 import sys
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 import time
 import urllib.error
 import urllib.request
@@ -57,6 +62,8 @@ ALLOWED_ORIGINS = [
     "http://localhost:8765",
     "http://127.0.0.1:8765",
     "tauri://localhost",
+    "http://tauri.localhost",
+    "https://tauri.localhost",
 ]
 
 app.add_middleware(

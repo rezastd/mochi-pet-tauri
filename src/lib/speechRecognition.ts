@@ -43,8 +43,8 @@ export function createSpeechRecognizer(callbacks: {
     };
 
     recognizer.onerror = (e: any) => {
-      if (e.error === 'not-allowed' || e.error === 'service-not-allowed' || e.error === 'audio-capture') {
-        // Fatal in this WebView (e.g. Tauri/WKWebView without Siri dictation permission).
+      if (e.error === 'not-allowed' || e.error === 'service-not-allowed' || e.error === 'audio-capture' || e.error === 'network') {
+        // Fatal in this WebView (e.g. Tauri/WKWebView without Siri dictation permission, or Windows WebView2).
         // Stop auto-restarting; the VAD + server-side Whisper path takes over.
         console.warn('[SpeechRecognition] unavailable:', e.error, '→ using Whisper via VAD');
         unavailable = true;
