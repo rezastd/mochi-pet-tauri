@@ -291,7 +291,14 @@ export function extractActionsFromMessage(
     actions.push(normalizeAction(fnName, parsedArgs));
   }
 
-  const rawContent = typeof message?.content === 'string' ? message.content : '';
+  const rawContent =
+    typeof message?.content === 'string'
+      ? message.content
+          .replace(/<\|channel>thought[\s\S]*?<channel\|>/gi, '')
+          .replace(/<(?:think|thought)>[\s\S]*?<\/(?:think|thought)>/gi, '')
+          .replace(/<\|thought\|>[\s\S]*?<\|thought\|>/gi, '')
+          .replace(/^\s*(?:<(?:think|thought)>|<\|channel>thought)[\s\S]*$/i, '')
+      : '';
 
   // 2. Legacy bracket-tag fallback when model didn't emit tool_calls
   if (actions.length === 0 && rawContent) {

@@ -665,12 +665,12 @@ export function processAssistantIntent(
   }
 
   // 0c. Screen Vision intent:
-  // "see what's on my screen", "can you see the screen", "look at my screen", "look at this error", "what's on my screen", "can you see my screen", "screenshot", "capture screen", "lihat layar"
+  // "see what's on my screen", "can you see the screen", "can you see the screenshot", "look at my screen", "look at this error", "what's on my screen", "can you see my screen", "screenshot", "capture screen", "lihat layar"
   const isScreenVisionQuery =
-    /\b(?:see|look|check|inspect|read|view|tell\s+me|explain|analyze|describe)\b.*?\b(?:screen|display|desktop|error|bug|code|layar)\b/i.test(text) ||
-    /\b(?:what(?:'s|\s+is)\s+on\s+(?:my\s+|the\s+|this\s+)?(?:screen|display|desktop|layar))\b/i.test(text) ||
-    /\b(?:can\s+you\s+(?:see|look|view|read|inspect)\s+(?:what(?:'s|\s+is)\s+on\s+)?(?:my\s+|the\s+|this\s+)?(?:screen|display|desktop|layar))\b/i.test(text) ||
-    /\b(?:can\s+you\s+(?:see|look\s+at)\s+(?:this|my\s+screen|the\s+screen|what\s+i(?:'m|\s+am)\s+doing))\b/i.test(text) ||
+    /\b(?:see|look|check|inspect|read|view|tell\s+me|explain|analyze|analyse|describe|summarize|review)\b.*?\b(?:screen|screenshot|screenshots|display|desktop|window|error|bug|code|layar)\b/i.test(text) ||
+    /\b(?:what(?:'s|\s+is)\s+(?:on|in)\s+(?:my\s+|the\s+|this\s+)?(?:screen|screenshot|screenshots|display|desktop|layar))\b/i.test(text) ||
+    /\b(?:can\s+you\s+(?:see|look|view|read|inspect|analyze|analyse)\s+(?:what(?:'s|\s+is)\s+(?:on|in)\s+)?(?:my\s+|the\s+|this\s+)?(?:screen|screenshot|screenshots|display|desktop|layar))\b/i.test(text) ||
+    /\b(?:can\s+you\s+(?:see|look\s+at)\s+(?:this|my\s+screen|the\s+screen|the\s+screenshot|this\s+screenshot|what\s+i(?:'m|\s+am)\s+doing))\b/i.test(text) ||
     lower.includes('look at my screen') ||
     lower.includes('look at the screen') ||
     lower.includes('see my screen') ||
@@ -683,6 +683,7 @@ export function processAssistantIntent(
     lower.includes('check the screen') ||
     lower.includes('capture screen') ||
     lower.includes('take a screenshot') ||
+    lower.includes('screenshot') ||
     lower.includes("what's on my screen") ||
     lower.includes('what is on my screen') ||
     lower.includes("what's on the screen") ||
@@ -700,7 +701,6 @@ export function processAssistantIntent(
     lower.includes('describe the screen') ||
     lower.includes('analyze my screen') ||
     lower.includes('analyze the screen') ||
-    lower === 'screenshot' ||
     lower === 'capture';
 
   if (isScreenVisionQuery) {
@@ -709,8 +709,19 @@ export function processAssistantIntent(
     const isPromptQuestion =
       lower.includes("what's") ||
       lower.includes('what is') ||
+      lower.includes('what') ||
       lower.includes('tell me') ||
       lower.includes('explain') ||
+      lower.includes('analyze') ||
+      lower.includes('analyse') ||
+      lower.includes('describe') ||
+      lower.includes('summarize') ||
+      lower.includes('summary') ||
+      lower.includes('review') ||
+      lower.includes('fix') ||
+      lower.includes('help') ||
+      lower.includes('lihat') ||
+      lower.includes('cek') ||
       lower.includes('see') ||
       lower.includes('look') ||
       lower.includes('check') ||

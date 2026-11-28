@@ -71,6 +71,56 @@ function resolveModelConfig(opts?: ModelQueryOptions) {
   };
 }
 
+function stripThinkingTags(text: string): string {
+  if (!text) return '';
+  return text
+    .replace(/<\|channel>thought[\s\S]*?<channel\|>/gi, '')
+    .replace(/<(?:think|thought)>[\s\S]*?<\/(?:think|thought)>/gi, '')
+    .replace(/<\|thought\|>[\s\S]*?<\|thought\|>/gi, '')
+    .replace(/^\s*(?:<(?:think|thought)>|<\|channel>thought)[\s\S]*$/i, '')
+    .trim();
+}
+
+function extractApiError(err: any): string {
+  if (!err) return '';
+  if (typeof err === 'string') return err;
+  if (typeof err?.message === 'string') return err.message;
+  try {
+    return JSON.stringify(err);
+  } catch {
+    return String(err);
+  }
+}
+
+async function resolveLocalModelId(cfg: ReturnType<typeof resolveModelConfig>): Promise<string> {
+  if (cfg.mode !== 'local') return cfg.model;
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    const raw = await invoke<string>('lm_studio_models', { baseUrl: cfg.baseUrl });
+    const data = JSON.parse(raw);
+    const models: string[] = (data.data || []).map((m: any) => m.id).filter(Boolean);
+    if (models.length === 0) return cfg.model;
+    if (models.includes(cfg.model)) return cfg.model;
+
+    const target = cfg.model.trim().toLowerCase();
+    const fuzzy = models.find((id) => {
+      const lower = id.toLowerCase();
+      return (
+        lower === target ||
+        lower.endsWith('/' + target) ||
+        lower.includes(target) ||
+        target.includes(lower)
+      );
+    });
+    if (fuzzy) return fuzzy;
+
+    const nonEmbed = models.find((id) => !/embed/i.test(id));
+    return nonEmbed || models[0];
+  } catch {
+    return cfg.model;
+  }
+}
+
 export async function checkLMStudioStatus(opts?: ModelQueryOptions): Promise<{
   connected: boolean;
   model: string;
@@ -96,7 +146,19 @@ export async function checkLMStudioStatus(opts?: ModelQueryOptions): Promise<{
     return { connected: false, model: cfg.model, models: [] };
   }
 
-  // 1. Try via Mochi Python Server (http://localhost:8765/health)
+  // 1. Try via Tauri Rust backend first (zero CORS, respects custom localUrl and freshly loaded models)
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    const raw = await invoke<string>('lm_studio_models', { baseUrl: cfg.baseUrl });
+    const data = JSON.parse(raw);
+    const models: string[] = (data.data || []).map((m: any) => m.id).filter(Boolean);
+    if (models.length > 0) {
+      const resolved = await resolveLocalModelId(cfg);
+      return { connected: true, model: resolved, models };
+    }
+  } catch {}
+
+  // 2. Fallback via Mochi Python Server (http://localhost:8765/health)
   try {
     const resp = await fetch(`${MOCHI_SERVER_HTTP}/health`);
     if (resp.ok) {
@@ -108,18 +170,6 @@ export async function checkLMStudioStatus(opts?: ModelQueryOptions): Promise<{
           : data.model || models[0] || cfg.model;
         return { connected: true, model, models };
       }
-    }
-  } catch {}
-
-  // 2. Try via Tauri Rust backend (zero CORS)
-  try {
-    const { invoke } = await import('@tauri-apps/api/core');
-    const raw = await invoke<string>('lm_studio_models', { baseUrl: cfg.baseUrl });
-    const data = JSON.parse(raw);
-    const models: string[] = (data.data || []).map((m: any) => m.id).filter(Boolean);
-    if (models.length > 0) {
-      const model = models.includes(cfg.model) ? cfg.model : models[0];
-      return { connected: true, model, models };
     }
   } catch {}
 
@@ -158,7 +208,7 @@ export async function pingLMStudioInference(
     if (resp.ok) {
       const data = await resp.json();
       if (data.ok) {
-        const reply = fixSelfAddressing(data.reply || '', petName, targetUser);
+        const reply = fixSelfAddressing(stripThinkingTags(data.reply || ''), petName, targetUser);
         return {
           ok: true,
           elapsedSec: String(data.elapsed_sec ?? ((Date.now() - start) / 1000).toFixed(2)),
@@ -172,8 +222,9 @@ export async function pingLMStudioInference(
   // 2. Try via Tauri Rust backend (curl POST with optional auth header)
   try {
     const { invoke } = await import('@tauri-apps/api/core');
+    const resolvedModel = cfg.mode === 'local' ? await resolveLocalModelId(cfg) : cfg.model;
     const payload = {
-      model: cfg.model,
+      model: resolvedModel,
       messages: [
         {
           role: 'system',
@@ -186,7 +237,7 @@ export async function pingLMStudioInference(
         },
         { role: 'user', content: 'Ping! Confirm you are live and ready!' },
       ],
-      max_tokens: 45,
+      max_tokens: 256,
       temperature: 0.7,
     };
     const raw = await invoke<string>('lm_studio_chat', {
@@ -200,12 +251,12 @@ export async function pingLMStudioInference(
       return {
         ok: false,
         elapsedSec,
-        model: cfg.model,
+        model: resolvedModel,
         reply: '',
-        error: typeof data.error === 'string' ? data.error : JSON.stringify(data.error),
+        error: extractApiError(data.error),
       };
     }
-    const rawReply = data.choices?.[0]?.message?.content?.trim() || '';
+    const rawReply = stripThinkingTags(data.choices?.[0]?.message?.content?.trim() || '');
     const cleanReply = fixSelfAddressing(
       rawReply.replace(/\[ACTION:[\s\S]*?\]/gi, '').trim(),
       petName,
@@ -214,7 +265,7 @@ export async function pingLMStudioInference(
     return {
       ok: true,
       elapsedSec,
-      model: data.model || cfg.model,
+      model: data.model || resolvedModel,
       reply: cleanReply,
     };
   } catch (err: any) {
@@ -233,7 +284,7 @@ export async function queryLMStudioBackend(
   petName: string,
   userName: string,
   systemOverride?: string,
-  maxTokens = 90,
+  maxTokens = 512,
   options?: ModelQueryOptions
 ): Promise<{ ok: boolean; text: string; model: string; actions?: ModelAction[]; mood?: string }> {
   const cfg = resolveModelConfig(options);
@@ -270,11 +321,12 @@ export async function queryLMStudioBackend(
       { role: 'user', content: prompt },
     ];
 
-    const modelKey = `${cfg.baseUrl}::${cfg.model}`;
+    let activeModel = cfg.model;
+    const modelKey = `${cfg.baseUrl}::${activeModel}`;
     const canTryTools = !systemOverride && !unsupportedToolModels.has(modelKey);
 
-    const buildPayload = (withTools: boolean) => ({
-      model: cfg.model,
+    const buildPayload = (modelId: string, withTools: boolean) => ({
+      model: modelId,
       messages,
       max_tokens: maxTokens,
       temperature: 0.7,
@@ -282,17 +334,34 @@ export async function queryLMStudioBackend(
     });
 
     let raw = await invoke<string>('lm_studio_chat', {
-      payloadJson: JSON.stringify(buildPayload(canTryTools)),
+      payloadJson: JSON.stringify(buildPayload(activeModel, canTryTools)),
       baseUrl: cfg.baseUrl,
       apiKey: cfg.apiKey || null,
     });
     let data = JSON.parse(raw);
 
+    // If local LM Studio rejected the configured model ID (e.g. model not found), resolve active loaded model
+    if (data?.error && cfg.mode === 'local') {
+      const errMsg = extractApiError(data.error);
+      if (/model.*not\s*found|no\s*model|not\s*loaded|invalid.*model/i.test(errMsg)) {
+        const resolved = await resolveLocalModelId(cfg);
+        if (resolved && resolved !== activeModel) {
+          activeModel = resolved;
+          raw = await invoke<string>('lm_studio_chat', {
+            payloadJson: JSON.stringify(buildPayload(activeModel, canTryTools)),
+            baseUrl: cfg.baseUrl,
+            apiKey: cfg.apiKey || null,
+          });
+          data = JSON.parse(raw);
+        }
+      }
+    }
+
     // Gracefully fall back if a local model rejects OpenAI `tools` schema
     if (data?.error && canTryTools) {
-      unsupportedToolModels.add(modelKey);
+      unsupportedToolModels.add(`${cfg.baseUrl}::${activeModel}`);
       raw = await invoke<string>('lm_studio_chat', {
-        payloadJson: JSON.stringify(buildPayload(false)),
+        payloadJson: JSON.stringify(buildPayload(activeModel, false)),
         baseUrl: cfg.baseUrl,
         apiKey: cfg.apiKey || null,
       });
@@ -300,16 +369,22 @@ export async function queryLMStudioBackend(
     }
 
     const message = data.choices?.[0]?.message;
-    if (message && (message.content || (Array.isArray(message.tool_calls) && message.tool_calls.length > 0))) {
-      const parsed = extractActionsFromMessage(message, petName, targetUser, fixSelfAddressing);
-      const prefix = cfg.mode === 'api' ? 'API' : 'LM Studio';
-      return {
-        ok: true,
-        text: parsed.cleanText,
-        model: `${prefix} (${data.model || cfg.model})`,
-        actions: parsed.actions,
-        mood: parsed.mood,
-      };
+    if (message) {
+      const cleanedMessage =
+        typeof message.content === 'string'
+          ? { ...message, content: stripThinkingTags(message.content) }
+          : message;
+      if (cleanedMessage.content || (Array.isArray(cleanedMessage.tool_calls) && cleanedMessage.tool_calls.length > 0)) {
+        const parsed = extractActionsFromMessage(cleanedMessage, petName, targetUser, fixSelfAddressing);
+        const prefix = cfg.mode === 'api' ? 'API' : 'LM Studio';
+        return {
+          ok: true,
+          text: parsed.cleanText,
+          model: `${prefix} (${data.model || activeModel})`,
+          actions: parsed.actions,
+          mood: parsed.mood,
+        };
+      }
     }
   } catch (e) {
     console.warn('Tauri model query error, trying companion server fallback:', e);
@@ -335,7 +410,7 @@ export async function queryLMStudioBackend(
         if (data.text && data.source !== 'fallback') {
           return {
             ok: true,
-            text: fixSelfAddressing(data.text, petName, targetUser),
+            text: fixSelfAddressing(stripThinkingTags(data.text), petName, targetUser),
             model: data.source || `${cfg.mode === 'api' ? 'API' : 'LM Studio'} (${cfg.model})`,
             actions: data.action ? [data.action] : [],
             mood: data.mood || 'happy',
@@ -362,46 +437,107 @@ export async function queryVisionBackend(
 ): Promise<{ ok: boolean; text: string; model: string }> {
   const cfg = resolveModelConfig(options);
   const targetUser = safeUserName(userName, petName);
+  let lastError = '';
+  let lastModel = cfg.model;
 
   const performVisionRequest = async (currentCfg: ReturnType<typeof resolveModelConfig>) => {
     const { invoke } = await import('@tauri-apps/api/core');
+    const resolvedModel =
+      currentCfg.mode === 'local' ? await resolveLocalModelId(currentCfg) : currentCfg.model;
+    lastModel = resolvedModel;
+
     const sysPrompt = `Your name is ${petName}. You are a sweet, intelligent desktop companion for ${targetUser}. You are inspecting an image or screenshot sent by ${targetUser}. Analyze what you see clearly, highlight any bugs, errors, text, or key details, and give sweet, constructive advice. Keep your response concise (2 to 3 sentences max) so it can be spoken out loud.`;
 
     const trimmedPrompt = (prompt || '').trim();
     const effectivePrompt =
       !trimmedPrompt ||
-      /^(?:can\s+you\s+(?:see|look\s+at)\s+(?:my\s+|the\s+)?screen\??|look\s+at\s+(?:my\s+|the\s+)?screen\??|what(?:'s|\s+is)\s+on\s+(?:my\s+|the\s+)?screen\??|what\s+do\s+you\s+see\??|can\s+you\s+see\s+this\??)$/i.test(
+      /^(?:can\s+you\s+(?:see|look\s+at)\s+(?:my\s+|the\s+|this\s+)?(?:screen|screenshot)\??|look\s+at\s+(?:my\s+|the\s+|this\s+)?(?:screen|screenshot)\??|what(?:'s|\s+is)\s+(?:on|in)\s+(?:my\s+|the\s+|this\s+)?(?:screen|screenshot)\??|what\s+do\s+you\s+see\??|can\s+you\s+see\s+this\??)$/i.test(
         trimmedPrompt
       )
         ? 'Describe what you see on my screen, including any active apps, windows, websites, text, code, or key details.'
         : trimmedPrompt;
 
-    const userContent = [
-      { type: 'text', text: effectivePrompt },
-      { type: 'image_url', image_url: { url: imageBase64 } },
-    ];
+    const sendVisionPayload = async (foldSystemPrompt: boolean, maxTokens: number, extraInstruction = '') => {
+      const userText = foldSystemPrompt
+        ? `${sysPrompt}\n\n${effectivePrompt}${extraInstruction}`
+        : `${effectivePrompt}${extraInstruction}`;
 
-    const payload = {
-      model: currentCfg.model,
-      messages: [
-        { role: 'system', content: sysPrompt },
-        { role: 'user', content: userContent },
-      ],
-      max_tokens: 280,
-      temperature: 0.5,
+      const messages = foldSystemPrompt
+        ? [
+            {
+              role: 'user',
+              content: [
+                { type: 'image_url', image_url: { url: imageBase64 } },
+                { type: 'text', text: userText },
+              ],
+            },
+          ]
+        : [
+            { role: 'system', content: sysPrompt },
+            {
+              role: 'user',
+              content: [
+                { type: 'image_url', image_url: { url: imageBase64 } },
+                { type: 'text', text: userText },
+              ],
+            },
+          ];
+
+      const payload = {
+        model: resolvedModel,
+        messages,
+        max_tokens: maxTokens,
+        temperature: 0.5,
+      };
+
+      const raw = await invoke<string>('lm_studio_chat', {
+        payloadJson: JSON.stringify(payload),
+        baseUrl: currentCfg.baseUrl,
+        apiKey: currentCfg.apiKey || null,
+      });
+      return JSON.parse(raw);
     };
 
-    const raw = await invoke<string>('lm_studio_chat', {
-      payloadJson: JSON.stringify(payload),
-      baseUrl: currentCfg.baseUrl,
-      apiKey: currentCfg.apiKey || null,
-    });
-    const data = JSON.parse(raw);
-    if (data.error) {
-      console.warn('[Vision API Error]:', data.error);
-      return null;
+    let data = await sendVisionPayload(false, 1024);
+
+    if (data?.error) {
+      const errMsg = extractApiError(data.error);
+      lastError = errMsg;
+      console.warn('[Vision API Error]:', errMsg);
+      const isHardUnsupported = /does not support images|image input|mmproj|multimodal|vision|clip/i.test(errMsg);
+      if (!isHardUnsupported) {
+        data = await sendVisionPayload(true, 1024);
+        if (data?.error) {
+          lastError = extractApiError(data.error);
+          console.warn('[Vision API Retry Error]:', lastError);
+          return null;
+        }
+      } else {
+        return null;
+      }
     }
-    const content = data.choices?.[0]?.message?.content?.trim() || '';
+
+    let message = data.choices?.[0]?.message;
+    let content = stripThinkingTags(message?.content?.trim() || '');
+    const hasReasoning = Boolean(
+      (typeof message?.reasoning_content === 'string' && message.reasoning_content.trim()) ||
+      (typeof message?.reasoning === 'string' && message.reasoning.trim())
+    );
+
+    if (!content && hasReasoning) {
+      data = await sendVisionPayload(false, 2048, '\n\nAnswer concisely in 2-3 sentences directly.');
+      if (data?.error) {
+        lastError = extractApiError(data.error);
+        return null;
+      }
+      message = data.choices?.[0]?.message;
+      content = stripThinkingTags(message?.content?.trim() || '');
+      if (!content) {
+        lastError = `Model "${resolvedModel}" spent all 2048 tokens on internal thinking without producing a visible answer.`;
+        return null;
+      }
+    }
+
     if (content) {
       const cleaned = fixSelfAddressing(
         content.replace(/\[(?:ACTION|[A-Z_]+):?[\s\S]*?\]/gi, '').trim(),
@@ -412,7 +548,7 @@ export async function queryVisionBackend(
       return {
         ok: true,
         text: cleaned,
-        model: `${prefix} (${data.model || currentCfg.model})`,
+        model: `${prefix} (${data.model || resolvedModel})`,
       };
     }
     return null;
@@ -421,7 +557,8 @@ export async function queryVisionBackend(
   try {
     const res = await performVisionRequest(cfg);
     if (res) return res;
-  } catch (err) {
+  } catch (err: any) {
+    lastError = err?.message || String(err);
     console.warn('Primary vision query error:', err);
   }
 
@@ -438,6 +575,21 @@ export async function queryVisionBackend(
         console.warn('[Vision] API fallback error:', e);
       }
     }
+  }
+
+  if (lastError) {
+    if (/does not support images|image input|mmproj|multimodal|vision|clip/i.test(lastError)) {
+      return {
+        ok: false,
+        text: `LM Studio reported "${lastError}" for model "${lastModel}". Please update LM Studio (v0.4.15+) and verify the vision projector (mmproj / eye icon) is loaded for this GGUF, or configure a Cloud API key in Settings! 📸`,
+        model: 'offline',
+      };
+    }
+    return {
+      ok: false,
+      text: `Vision analysis failed on "${lastModel}": ${lastError}`,
+      model: 'offline',
+    };
   }
 
   return {

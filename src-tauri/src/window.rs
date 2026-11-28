@@ -105,8 +105,14 @@ pub async fn hide_pet_window(app: tauri::AppHandle) {
 
 #[tauri::command]
 pub async fn quit_app(app: tauri::AppHandle) {
-    crate::voice_server::stop_voice_server();
-    crate::tts::stop_tracked_speech();
+    if let Some(win) = app.get_webview_window("pet") {
+        let _ = win.hide();
+    }
+    let _ = tokio::task::spawn_blocking(|| {
+        crate::voice_server::stop_voice_server();
+        crate::tts::stop_tracked_speech();
+    })
+    .await;
     app.exit(0);
 }
 

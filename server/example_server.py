@@ -256,6 +256,12 @@ def extract_actions_and_clean(content: str, user_name: str, pet_name: str) -> Tu
     target_user = safe_user_name(user_name, pet_name)
     action = None
 
+    if content:
+        content = re.sub(r"<\|channel>thought[\s\S]*?<channel\|>", "", content, flags=re.IGNORECASE)
+        content = re.sub(r"<(?:think|thought)>[\s\S]*?</(?:think|thought)>", "", content, flags=re.IGNORECASE)
+        content = re.sub(r"<\|thought\|>[\s\S]*?<\|thought\|>", "", content, flags=re.IGNORECASE)
+        content = re.sub(r"^\s*(?:<(?:think|thought)>|<\|channel>thought)[\s\S]*$", "", content, flags=re.IGNORECASE)
+
     # 1. Standard [ACTION: name {json}]
     action_match = re.search(r"\[ACTION:\s*([a-zA-Z0-9_]+)(?:\s+([\s\S]*?))?\]", content)
     if action_match:
@@ -500,7 +506,7 @@ def query_lm_studio_sync(
         payload: Dict[str, Any] = {
             "model": target_model,
             "messages": messages,
-            "max_tokens": 90,
+            "max_tokens": 512,
             "temperature": 0.7,
         }
         if with_tools:
@@ -577,7 +583,10 @@ async def handle_client_ws(ws: WebSocket):
                     m_cfg = payload.get("model_config")
                     if isinstance(m_cfg, dict):
                         session_base_url = m_cfg.get("base_url") or session_base_url
-                        session_api_key = m_cfg.get("api_key") or session_api_key
+                        if m_cfg.get("mode") == "local":
+                            session_api_key = ""
+                        elif m_cfg.get("api_key"):
+                            session_api_key = m_cfg.get("api_key")
                         session_model = m_cfg.get("model") or session_model
 
                     if msg_type == "handshake":

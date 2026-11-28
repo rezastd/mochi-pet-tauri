@@ -80,6 +80,7 @@
   // Diagnostic & Voice Server state
   let lmStudioStatus: 'checking' | 'connected' | 'disconnected' = 'checking';
   let lmStudioModel = editModelMode === 'api' ? editApiModel : editLocalModel;
+  let detectedLocalModels: string[] = [];
   let lmStudioPingResult = '';
   let isPinging = false;
 
@@ -143,6 +144,9 @@
       apiKey: editApiKey,
       model: editModelMode === 'api' ? editApiModel : editLocalModel,
     });
+    if (editModelMode === 'local') {
+      detectedLocalModels = res.models || [];
+    }
     if (res.connected) {
       lmStudioStatus = 'connected';
       lmStudioModel = res.model || (editModelMode === 'api' ? editApiModel : editLocalModel);
@@ -432,6 +436,22 @@
             placeholder="lfm3-audio-2b"
             class="setting-input compact-input"
           />
+          {#if detectedLocalModels.length > 0}
+            <div class="preset-pill-row" style="margin-top: 4px;">
+              <span class="sub-label" style="margin: 0; align-self: center;">Detected:</span>
+              {#each detectedLocalModels as m}
+                <button
+                  type="button"
+                  class="preset-pill"
+                  class:active={editLocalModel === m}
+                  on:click={() => (editLocalModel = m)}
+                  title="Use model {m}"
+                >
+                  {m}
+                </button>
+              {/each}
+            </div>
+          {/if}
         </div>
       </div>
     {:else}

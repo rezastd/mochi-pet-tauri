@@ -20,7 +20,7 @@
   import { focusStore } from './lib/focus';
   import { fetchMorningBriefing, shouldOfferMorningBriefing, type MorningBriefingData } from './lib/morningBriefing';
   import { createVAD, type VADController } from './lib/vad';
-  import { createSpeechRecognizer, shouldUseWebSpeech } from './lib/speechRecognition';
+  import { createSpeechRecognizer, shouldUseWebSpeech, isWindowsPlatform } from './lib/speechRecognition';
   import { audioPlayer, isSpeaking, speakText, stopSpeech, companionVoiceName } from './lib/audio';
   import {
     fixSelfAddressing,
@@ -114,8 +114,10 @@
   let lastModelSource = 'Local LM Studio';
 
   // Drag-and-scroll tracking for top actions menu
+  const ACTIONS_DRAG_THRESHOLD = 5;
   let topActionsTrack: HTMLElement | null = null;
   let isDraggingActions = false;
+  let didDragActions = false;
   let startActionsX = 0;
   let scrollActionsStart = 0;
 
@@ -127,6 +129,7 @@
   function handleActionsMouseDown(e: MouseEvent) {
     if (!topActionsTrack) return;
     isDraggingActions = true;
+    didDragActions = false;
     startActionsX = e.pageX - topActionsTrack.offsetLeft;
     scrollActionsStart = topActionsTrack.scrollLeft;
   }
@@ -134,12 +137,25 @@
   function handleActionsMouseMove(e: MouseEvent) {
     if (!isDraggingActions || !topActionsTrack) return;
     const x = e.pageX - topActionsTrack.offsetLeft;
-    const walk = (x - startActionsX) * 1.4;
+    const delta = x - startActionsX;
+    if (!didDragActions && Math.abs(delta) <= ACTIONS_DRAG_THRESHOLD) {
+      return;
+    }
+    didDragActions = true;
+    const walk = delta * 1.4;
     topActionsTrack.scrollLeft = scrollActionsStart - walk;
   }
 
   function handleActionsMouseUp() {
     isDraggingActions = false;
+  }
+
+  function handleActionsClickCapture(e: MouseEvent) {
+    if (didDragActions) {
+      e.preventDefault();
+      e.stopPropagation();
+      didDragActions = false;
+    }
   }
 
   // Conversational state for Wake-Word gate & Active Turn Window
@@ -201,16 +217,18 @@
     isCapturingScreen = true;
     isAwake = true;
     resetAwakeTimer(35);
-    statusText = interactive
+    const isWin = isWindowsPlatform();
+    const effectiveInteractive = isWin ? false : interactive;
+    statusText = effectiveInteractive
       ? 'Click and drag on your screen to select an area... 📸'
       : (promptToAnalyze ? 'Capturing screen to inspect... 📸' : 'Capturing screen... 📸');
     try {
       const { invoke } = await import('@tauri-apps/api/core');
-      if (!interactive) {
+      if (!effectiveInteractive || isWin) {
         await invoke('hide_pet_window');
         await new Promise((r) => setTimeout(r, 220));
       }
-      const dataUrl = await invoke<string>('capture_screen', { interactive });
+      const dataUrl = await invoke<string>('capture_screen', { interactive: effectiveInteractive });
       await invoke('show_pet_window');
       if (dataUrl) {
         pendingVisionImage = dataUrl;
@@ -510,6 +528,8 @@
 
   const LFM3_WS_URL = 'ws://localhost:8765';
   let lastSyncedWsProfileSig = '';
+  let lastDispatchedPrompt = '';
+  let wsActionHandledTurn = false;
 
   function buildWsHandshakePayload() {
     const targetUser = safeUserName($profileStore.userName, $profileStore.petName);
@@ -582,12 +602,16 @@
             const msg = JSON.parse(e.data);
 
             if (msg.type === 'action') {
-              dispatchModelTurnActions(
-                [{ action: msg.action, data: msg.data }],
-                '',
-                '',
-                getBrainActionCallbacks()
-              );
+              if (
+                dispatchModelTurnActions(
+                  [{ action: msg.action, data: msg.data }],
+                  '',
+                  lastDispatchedPrompt,
+                  getBrainActionCallbacks()
+                )
+              ) {
+                wsActionHandledTurn = true;
+              }
             }
 
             if (msg.type === 'transcript') {
@@ -602,9 +626,13 @@
 
             if (msg.type === 'text') {
               clearPendingReply();
+              if (wsActionHandledTurn) {
+                wsActionHandledTurn = false;
+                return;
+              }
               const raw = msg.text || '';
 
-              if (dispatchModelTurnActions(undefined, raw, '', getBrainActionCallbacks())) {
+              if (dispatchModelTurnActions(undefined, raw, lastDispatchedPrompt, getBrainActionCallbacks())) {
                 return;
               }
 
@@ -887,6 +915,8 @@
     const targetUser = safeUserName($profileStore.userName, $profileStore.petName);
     clearPendingReply();
     if (ws && ws.readyState === WebSocket.OPEN) {
+      lastDispatchedPrompt = text;
+      wsActionHandledTurn = false;
       ws.send(
         JSON.stringify({
           type: 'user_speech',
@@ -1451,9 +1481,14 @@
         on:mousedown={handleActionsMouseDown}
         on:mousemove={handleActionsMouseMove}
         on:mouseup={handleActionsMouseUp}
-        on:mouseleave={handleActionsMouseUp}
+        on:mouseleave={() => {
+          handleActionsMouseUp();
+          didDragActions = false;
+        }}
+        on:click|capture={handleActionsClickCapture}
       >
         <button
+          type="button"
           class="icon-btn"
           class:ui-toggle-on={uiHidden}
           on:click={() => (uiHidden = !uiHidden)}
@@ -1462,6 +1497,7 @@
           {uiHidden ? '👁️' : '🙈'}
         </button>
         <button
+          type="button"
           class="icon-btn"
           class:ui-toggle-on={isFullscreenHeight}
           on:click={toggleFullscreenHeight}
@@ -1469,29 +1505,35 @@
         >
           {isFullscreenHeight ? '🗗' : '⛶'}
         </button>
-        <button class="icon-btn" on:click={() => handleCaptureScreen(true)} title="Capture Screen / Area 📸">
+        <button type="button" class="icon-btn" on:click={() => handleCaptureScreen(true)} title="Capture Screen / Area 📸">
           📸
         </button>
-        <button class="icon-btn" on:click={() => triggerMorningBriefingManual()} title="Morning Briefing ⛅">
+        <button type="button" class="icon-btn" on:click={() => triggerMorningBriefingManual()} title="Morning Briefing ⛅">
           ⛅
         </button>
-        <button class="icon-btn" on:click={() => openAssistantTab('focus')} title="Focus Timer 🍅">
+        <button type="button" class="icon-btn" on:click={() => openAssistantTab('focus')} title="Focus Timer 🍅">
           🍅
         </button>
-        <button class="icon-btn wrapup-icon-btn" on:click={triggerMoodCheckin} title="End-of-Work Mood Check-in 🌅">
+        <button type="button" class="icon-btn wrapup-icon-btn" on:click={triggerMoodCheckin} title="End-of-Work Mood Check-in 🌅">
           🌅
         </button>
-        <button class="icon-btn" on:click={() => (showStats = !showStats)} title="Companion Stats 📊">
+        <button type="button" class="icon-btn" on:click={() => (showStats = !showStats)} title="Companion Stats 📊">
           📊
         </button>
-        <button class="icon-btn" on:click={() => openAssistantTab('settings')} title="Settings & Voice ⚙️">
+        <button type="button" class="icon-btn" on:click={() => openAssistantTab('settings')} title="Settings & Voice ⚙️">
           ⚙️
-        </button>
-        <button class="icon-btn" on:click={quitApp} title="Quit Mochi Pet">
-          ✕
         </button>
       </div>
     </div>
+    <button
+      type="button"
+      class="icon-btn quit-btn"
+      on:click|stopPropagation={quitApp}
+      title="Quit Mochi Pet"
+      aria-label="Quit Mochi Pet"
+    >
+      ✕
+    </button>
   </header>
 
   <!-- Tamagotchi Stats Popup Drawer -->
@@ -1756,7 +1798,7 @@
     flex-direction: column;
     align-items: center;
     justify-content: space-between;
-    padding: 8px 12px 10px 12px;
+    padding: 12px 14px 10px 14px;
     background: transparent;
     position: relative;
     overflow: hidden;
@@ -1764,7 +1806,7 @@
   }
 
   .mochi-app-root.fullscreen-height {
-    padding: 10px 16px 14px 16px;
+    padding: 14px 16px 14px 16px;
   }
 
   .top-nav {
@@ -2068,7 +2110,6 @@
     gap: 3px;
     overflow-x: auto;
     overflow-y: hidden;
-    scroll-behavior: smooth;
     scrollbar-width: none;
     -ms-overflow-style: none;
     -webkit-overflow-scrolling: touch;
@@ -2109,6 +2150,22 @@
   .icon-btn:hover {
     background: #ffffff;
     transform: scale(1.08);
+  }
+
+  .quit-btn {
+    flex-shrink: 0;
+    margin-left: 4px;
+    width: 24px;
+    height: 24px;
+    position: relative;
+    z-index: 30;
+    -webkit-app-region: no-drag;
+  }
+
+  .quit-btn:hover {
+    background: #fee2e2;
+    border-color: #fca5a5;
+    color: #dc2626;
   }
 
   .wrapup-icon-btn {
