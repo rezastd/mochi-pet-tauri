@@ -1,0 +1,115 @@
+name: Release Windows
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      signing_policy:
+        description: 'Optional SignPath signing policy override (e.g. test-signing or release-signing)'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    outputs:
+      artifact-id: ${{ steps.upload-unsigned.outputs.artifact-id }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: 'npm'
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build Tauri Windows app & MSI
+        run: npm run tauri build -- --bundles msi
+
+      - name: Collect unsigned release files
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path unsigned-release | Out-Null
+          $exe = "src-tauri/target/release/mochi-pet.exe"
+          $msis = Get-ChildItem -Path "src-tauri/target/release/bundle/msi" -Filter "*.msi" -ErrorAction SilentlyContinue
+          if (-not (Test-Path $exe)) {
+            throw "Expected executable not found: $exe"
+          }
+          if (-not $msis -or $msis.Count -eq 0) {
+            throw "Expected .msi installer not found in src-tauri/target/release/bundle/msi"
+          }
+          Copy-Item $exe -Destination unsigned-release/
+          $msis | Copy-Item -Destination unsigned-release/
+          Get-ChildItem unsigned-release/
+
+      - name: Upload unsigned Windows artifact
+        id: upload-unsigned
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-windows-release
+          path: unsigned-release/
+
+  sign-windows:
+    needs: build-windows
+    if: vars.SIGNPATH_ENABLED == 'true'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Submit signing request to SignPath
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'mochi-pet-tauri' }}
+          signing-policy-slug: ${{ inputs.signing_policy || vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
+          github-artifact-id: ${{ needs.build-windows.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: ${{ github.workspace }}/signed-release
+
+      - name: Upload signed Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: signed-windows-release
+          path: ${{ github.workspace }}/signed-release/
+
+      - name: Publish signed GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ github.workspace }}/signed-release/*
+
+  release-unsigned:
+    needs: build-windows
+    if: startsWith(github.ref, 'refs/tags/v') && vars.SIGNPATH_ENABLED != 'true'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download unsigned Windows artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: unsigned-windows-release
+          path: unsigned-release/
+
+      - name: Publish unsigned GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: unsigned-release/*

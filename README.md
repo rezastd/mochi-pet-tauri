@@ -233,6 +233,15 @@ python3 example_server.py --port 8765
 
 ---
 
+## 🔐 Code Signing
+
+Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+
+- See [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md) for our signing roles, artifact scope, and privacy policy.
+- See [docs/SIGNPATH_SETUP.md](docs/SIGNPATH_SETUP.md) for instructions on configuring GitHub Actions + SignPath Foundation for Windows releases.
+
+---
+
 ## 📜 License
 
 MIT License. See [LICENSE](LICENSE) for details.
