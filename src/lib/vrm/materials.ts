@@ -54,26 +54,32 @@ function toPhysical(src: AnyMat): THREE.Material {
     mat.sheen = 0.4;
     mat.sheenRoughness = 0.65;
     mat.sheenColor = new THREE.Color(1.0, 0.82, 0.78);
-    mat.emissive = new THREE.Color(1.0, 0.8, 0.75);
-    mat.emissiveMap = src.map ?? null;
-    mat.emissiveIntensity = 0.36;
+    if (src.map) {
+      mat.emissive = new THREE.Color(1.0, 0.8, 0.75);
+      mat.emissiveMap = src.map;
+      mat.emissiveIntensity = 0.36;
+    }
   } else if (/EyeIris|EyeWhite/i.test(name)) {
     // Wet, glossy eyes.
     mat.roughness = 0.15;
     mat.clearcoat = 1;
     mat.clearcoatRoughness = 0.05;
-    mat.emissive = new THREE.Color(1, 1, 1);
-    mat.emissiveMap = src.map ?? null;
-    mat.emissiveIntensity = 0.35;
+    if (src.map) {
+      mat.emissive = new THREE.Color(1, 1, 1);
+      mat.emissiveMap = src.map;
+      mat.emissiveIntensity = 0.35;
+    }
   } else if (/HAIR/i.test(name)) {
     // Silky hair with a soft specular band.
     mat.roughness = 0.38;
     mat.sheen = 1;
     mat.sheenRoughness = 0.3;
     mat.sheenColor = new THREE.Color(1, 1, 1);
-    mat.emissive = new THREE.Color(1, 1, 1);
-    mat.emissiveMap = src.map ?? null;
-    mat.emissiveIntensity = 0.08;
+    if (src.map) {
+      mat.emissive = new THREE.Color(1, 1, 1);
+      mat.emissiveMap = src.map;
+      mat.emissiveIntensity = 0.08;
+    }
   } else if (/Shoes/i.test(name)) {
     mat.roughness = 0.42;
     mat.clearcoat = 0.4;
