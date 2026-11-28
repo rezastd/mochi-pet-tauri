@@ -20,7 +20,7 @@
   import { focusStore } from './lib/focus';
   import { fetchMorningBriefing, shouldOfferMorningBriefing, type MorningBriefingData } from './lib/morningBriefing';
   import { createVAD, type VADController } from './lib/vad';
-  import { createSpeechRecognizer } from './lib/speechRecognition';
+  import { createSpeechRecognizer, shouldUseWebSpeech } from './lib/speechRecognition';
   import { audioPlayer, isSpeaking, speakText, stopSpeech, companionVoiceName } from './lib/audio';
   import {
     fixSelfAddressing,
@@ -36,6 +36,8 @@
   } from './lib/webSearch';
   import { AutonomousCompanion } from './lib/autonomousCompanion';
   import { evaluateWakeWord } from './lib/wakeWord';
+  import { EchoGuard } from './lib/echoGuard';
+  import { dispatchModelTurnActions, type BrainActionCallbacks } from './lib/brainRouter';
   import { activeAppStore } from './lib/osContext';
   import { soundscapeStore } from './lib/soundscape';
   import {
@@ -101,7 +103,13 @@
   let isCapturingScreen = false;
   let isVisionAnalyzing = false;
   let wellnessInterval: number | null = null;
-  let voiceHint = `Say "Hey ${$profileStore?.petName || 'Mochi'}" (or "Hey Matcha") or type below!`;
+  function formatIdleWakeHint(petName: string): string {
+    const name = (petName || 'Mochi').trim();
+    const wakeHintName =
+      name.toLowerCase() === 'mochi' ? 'Mochi" (or "Hey Matcha' : name;
+    return `Say "Hey ${wakeHintName}" or type below!`;
+  }
+  let voiceHint = formatIdleWakeHint($profileStore?.petName || 'Mochi');
   let userChatText = '';
   let lastModelSource = 'Local LM Studio';
 
@@ -165,11 +173,7 @@
       awakeTimer = null;
     }
     isAwake = false;
-    const wakeHintName =
-      $profileStore.petName.toLowerCase() === 'mochi'
-        ? 'Mochi" (or "Hey Matcha'
-        : $profileStore.petName;
-    voiceHint = `Say "Hey ${wakeHintName}" or type below!`;
+    voiceHint = formatIdleWakeHint($profileStore.petName);
     if (notifyUser) {
       const farewell = `Going to sleep! Say "Hey ${$profileStore.petName}" whenever you need me. 💤`;
       statusText = farewell;
@@ -335,8 +339,7 @@
       stopSpeech();
       audioPlayer.bargeIn(ws);
     }
-    lastHandledTranscript = text;
-    lastTranscriptTime = Date.now();
+    echoGuard.recordAccepted(text, 'text');
     voiceHint = `You: "${text}"`;
     if ($profileStore.wakeWordEnabled) {
       isAwake = true;
@@ -355,13 +358,9 @@
   }
 
   // Echo guard state to prevent acoustic self-hearing feedback loops
+  const echoGuard = new EchoGuard();
   let isCompanionSpeaking = false;
   let prevCompanionSpeaking = false;
-  let lastCompanionSpokeTime = 0;
-  let recentMochiUtterances: { text: string; at: number }[] = [];
-  let lastHandledTranscript = '';
-  let lastTranscriptTime = 0;
-  let lastAcceptedWebSpeechAt = 0;
   let isDestroyed = false;
   let wsReconnectTimer: number | null = null;
   let speechStartedAsBargeIn = false;
@@ -443,10 +442,11 @@
   $: if ($isSpeaking !== prevCompanionSpeaking) {
     prevCompanionSpeaking = $isSpeaking;
     isCompanionSpeaking = $isSpeaking;
-    lastCompanionSpokeTime = Date.now();
     if ($isSpeaking) {
+      echoGuard.markSpeakingStarted();
       speechRecognizer?.setMuted(true);
     } else {
+      echoGuard.markSpeakingEnded();
       // Keep recognizer muted briefly after speech to let speaker echo fade
       setTimeout(() => {
         if (!$isSpeaking) {
@@ -460,70 +460,34 @@
     }
   }
 
-  function recordMochiUtterance(text: string) {
-    const now = Date.now();
-    lastCompanionSpokeTime = now;
-    const clean = text.toLowerCase().replace(/[^a-z0-9 ]/g, ' ').replace(/\s+/g, ' ').trim();
-    if (clean) {
-      recentMochiUtterances = [
-        ...recentMochiUtterances.filter((u) => now - u.at < 10000),
-        { text: clean, at: now },
-      ].slice(-10);
-    }
-  }
-
-  function isEchoOfMochi(transcript: string): boolean {
-    const now = Date.now();
-    const speaking = isCompanionSpeaking || $isSpeaking;
-    // Acoustic speaker echo can only occur while speaking or within ~1.2s after TTS ends
-    if (!speaking && now - lastCompanionSpokeTime > 1200) {
-      return false;
-    }
-
-    const cleanUser = transcript.toLowerCase().replace(/[^a-z0-9 ]/g, ' ').replace(/\s+/g, ' ').trim();
-    if (!cleanUser) return true;
-
-    const userWords = cleanUser.split(/\s+/).filter(Boolean);
-    if (userWords.length === 0) return true;
-
-    for (const item of recentMochiUtterances) {
-      if (now - item.at > 3000 && !speaking) continue;
-      const mochiUtterance = item.text;
-
-      // Exact full match is always an echo
-      if (cleanUser === mochiUtterance) {
-        return true;
-      }
-
-      // If companion is actively speaking out loud, drop utterances that are substrings of Mochi's words
-      if (speaking) {
-        if (mochiUtterance.includes(cleanUser) || cleanUser.includes(mochiUtterance)) {
-          return true;
-        }
-        const mochiWords = new Set(mochiUtterance.split(/\s+/).filter(Boolean));
-        let matchCount = 0;
-        for (const w of userWords) {
-          if (mochiWords.has(w)) matchCount++;
-        }
-        const overlap = matchCount / Math.max(userWords.length, 1);
-        if (overlap >= 0.75 && userWords.length >= 3) {
-          return true;
-        }
-      } else {
-        // Once speech has ended, only filter if the user's utterance is substantial (>= 4 words)
-        // and is mostly an exact subset of what Mochi said. Never drop short queries (1-3 words)!
-        if (userWords.length >= 4 && mochiUtterance.includes(cleanUser)) {
-          return true;
-        }
-      }
-    }
-    return false;
-  }
-
   function speakCompanion(text: string) {
     const clean = fixSelfAddressing(text, $profileStore.petName, $profileStore.userName);
-    recordMochiUtterance(clean);
+    echoGuard.recordUtterance(clean);
     speakText(clean);
+  }
+
+  function getBrainActionCallbacks(): BrainActionCallbacks {
+    return {
+      petName: $profileStore.petName,
+      userName: $profileStore.userName,
+      onStatus: (text) => {
+        statusText = text;
+      },
+      onWebSearch: (q) => handleWebSearchIntent(q),
+      onWebFetch: (u) => handleWebFetchIntent(u),
+      onCaptureScreen: (inter, prompt) => handleCaptureScreen(inter, prompt),
+      onOpenMoodCheckin: () => {
+        showMoodCheckin = true;
+      },
+      onStartDance: () => handleDance(),
+      onStopDance: () => {
+        isDancing = false;
+        if (danceTimer) clearTimeout(danceTimer);
+        autonomousCompanion?.notifyManualAction('stop');
+        statusText = `Phew! Catching my breath, ${$profileStore.userName}! ✨`;
+      },
+      onHeadOnPalm: () => handleHeadOnPalm(),
+    };
   }
 
   function getActiveModelConfig() {
@@ -545,9 +509,46 @@
   }
 
   const LFM3_WS_URL = 'ws://localhost:8765';
+  let lastSyncedWsProfileSig = '';
+
+  function buildWsHandshakePayload() {
+    const targetUser = safeUserName($profileStore.userName, $profileStore.petName);
+    const modelConfig = getActiveModelConfig();
+    return {
+      type: 'handshake',
+      pet_name: $profileStore.petName,
+      user_name: targetUser,
+      model_config: modelConfig,
+    };
+  }
+
+  function sendWsHandshake(socket: WebSocket) {
+    const payload = buildWsHandshakePayload();
+    lastSyncedWsProfileSig = JSON.stringify([
+      payload.pet_name,
+      payload.user_name,
+      payload.model_config,
+    ]);
+    socket.send(JSON.stringify(payload));
+  }
+
+  $: {
+    const petName = $profileStore.petName;
+    const targetUser = safeUserName($profileStore.userName, petName);
+    const modelCfg = getActiveModelConfig();
+    const sig = JSON.stringify([petName, targetUser, modelCfg]);
+    if (micEnabled && !isAwake && !isListening) {
+      voiceHint = formatIdleWakeHint(petName);
+    }
+    if (ws && ws.readyState === WebSocket.OPEN && sig !== lastSyncedWsProfileSig) {
+      sendWsHandshake(ws);
+    }
+  }
 
   function connectLFM3() {
     if (isDestroyed) return;
+    clearPendingReply();
+    clearPendingSttFallback();
     if (wsReconnectTimer) {
       clearTimeout(wsReconnectTimer);
       wsReconnectTimer = null;
@@ -571,14 +572,7 @@
         if (!statusText) {
           statusText = `${$profileStore.petName} is listening! Powered by ${$profileStore.modelMode === 'api' ? $profileStore.apiModel : $profileStore.localModel}, ${targetUser}! 🍡`;
         }
-        socket.send(
-          JSON.stringify({
-            type: 'handshake',
-            pet_name: $profileStore.petName,
-            user_name: targetUser,
-            model_config: getActiveModelConfig(),
-          })
-        );
+        sendWsHandshake(socket);
       };
 
       socket.onmessage = (e) => {
@@ -588,59 +582,19 @@
             const msg = JSON.parse(e.data);
 
             if (msg.type === 'action') {
-              if (msg.action === 'open_mood_checkin') {
-                showMoodCheckin = true;
-              } else if (msg.action === 'web_search') {
-                const q = typeof msg.data === 'string' ? msg.data : msg.data?.query || '';
-                if (q) handleWebSearchIntent(q);
-              } else if (msg.action === 'web_fetch') {
-                const u = typeof msg.data === 'string' ? msg.data : msg.data?.url || '';
-                if (u) handleWebFetchIntent(u);
-              } else if (msg.action === 'start_dance') {
-                handleDance();
-              } else if (msg.action === 'stop_dance') {
-                isDancing = false;
-                if (danceTimer) clearTimeout(danceTimer);
-                autonomousCompanion?.notifyManualAction('stop');
-                statusText = `Phew! Catching my breath, ${$profileStore.userName}! ✨`;
-              } else if (msg.action === 'head_on_palm') {
-                handleHeadOnPalm();
-              } else if (msg.action === 'capture_screen') {
-                const inter = msg.data?.interactive ?? false;
-                const prompt = msg.data?.prompt;
-                const auto = msg.data?.autoAnalyze ?? false;
-                handleCaptureScreen(inter, auto ? prompt : undefined);
-              } else if (msg.action === 'add_task') {
-                const taskText = typeof msg.data === 'string' ? msg.data : msg.data?.text || '';
-                // If model mistakenly formatted a search query as a task (e.g. "Find fancy restaurants in Bogor")
-                if (/^(?:find|search|look up|check|browse|recommend)\s+/i.test(taskText)) {
-                  handleWebSearchIntent(taskText);
-                } else {
-                  const res = executeAssistantAction(msg.action, msg.data);
-                  if (res.message) {
-                    statusText = fixSelfAddressing(
-                      res.message,
-                      $profileStore.petName,
-                      $profileStore.userName
-                    );
-                  }
-                }
-              } else {
-                const res = executeAssistantAction(msg.action, msg.data);
-                if (res.message) {
-                  statusText = fixSelfAddressing(
-                    res.message,
-                    $profileStore.petName,
-                    $profileStore.userName
-                  );
-                }
-              }
+              dispatchModelTurnActions(
+                [{ action: msg.action, data: msg.data }],
+                '',
+                '',
+                getBrainActionCallbacks()
+              );
             }
 
             if (msg.type === 'transcript') {
+              clearPendingSttFallback();
               // Server-side Whisper transcription of VAD audio. Only skip if Web Speech
               // already delivered an ACCEPTED utterance within the last 2.5s.
-              if (Date.now() - lastAcceptedWebSpeechAt > 2500 && msg.text) {
+              if (Date.now() - echoGuard.lastAcceptedWebSpeechAt > 2500 && msg.text) {
                 handleSpeechTranscript(msg.text, 'whisper');
               }
               return;
@@ -650,23 +604,8 @@
               clearPendingReply();
               const raw = msg.text || '';
 
-              // Check if raw text contains an unhandled search action from small model
-              const searchTagMatch =
-                raw.match(/\[(?:ACTION:\s*web_search|SEARCH|WEB_SEARCH)(?:\s+([\s\S]*?))?\]/i) ||
-                raw.match(/\[ADD_TASK:?\s*["']?((?:Find|Search|Look up|Check|Browse|Recommend)\s+[\s\S]*?)["']?\]/i);
-
-              if (searchTagMatch) {
-                let query = searchTagMatch[1] || '';
-                try {
-                  const parsed = JSON.parse(query);
-                  query = parsed.query || query;
-                } catch {
-                  query = query.replace(/^["']|["']$/g, '');
-                }
-                if (query) {
-                  handleWebSearchIntent(query);
-                  return;
-                }
+              if (dispatchModelTurnActions(undefined, raw, '', getBrainActionCallbacks())) {
+                return;
               }
 
               // Strip ANY bracket tags completely from view & speech
@@ -717,8 +656,6 @@
     const text = transcript.trim();
     if (!text) return;
 
-    const now = Date.now();
-
     // 1. Drop if companion is speaking
     if (isCompanionSpeaking || $isSpeaking) {
       console.log('[EchoGuard] Dropped transcript while companion is speaking:', text);
@@ -726,7 +663,7 @@
     }
 
     // 2. Drop if within brief reverberation cooldown window
-    if (now - lastCompanionSpokeTime < 350) {
+    if (echoGuard.isInReverberationCooldown(350)) {
       console.log('[EchoGuard] Dropped transcript during reverberation cooldown:', text);
       return;
     }
@@ -736,7 +673,7 @@
     const wake = evaluateWakeWord(text, $profileStore.petName, ['Mochi', 'Matcha']);
 
     // 3. Drop if transcript is a recent acoustic echo of Mochi (never block a pure wake-up call!)
-    if (!(wake.hasWakeWord && wake.isOnlyWakeWord) && isEchoOfMochi(text)) {
+    if (!(wake.hasWakeWord && wake.isOnlyWakeWord) && echoGuard.isEchoOfCompanion(text, isCompanionSpeaking || $isSpeaking)) {
       console.log('[EchoGuard] Dropped transcript matching recent Mochi speech:', text);
       return;
     }
@@ -745,7 +682,7 @@
     if (wake.isDismissal) {
       if (isAwake || !$profileStore.wakeWordEnabled) {
         console.log('[WakeWord] User dismissed conversation:', text);
-        if (source === 'webspeech') lastAcceptedWebSpeechAt = now;
+        if (source === 'webspeech') echoGuard.lastAcceptedWebSpeechAt = Date.now();
         putToSleep(true);
         return;
       }
@@ -754,23 +691,21 @@
     // If wake-word enforcement is enabled, check wake-word BEFORE recording duplicate state
     if ($profileStore.wakeWordEnabled && !isAwake && !wake.hasWakeWord) {
       console.log('[WakeWord] Ignored background speech (wake word not detected):', text);
-      voiceHint = `Heard: "${text.slice(0, 24)}..." • (Say "Hey ${$profileStore.petName}" or "Hey Matcha")`;
+      const wakeTarget =
+        $profileStore.petName.toLowerCase() === 'mochi'
+          ? '"Hey Mochi" or "Hey Matcha"'
+          : `"Hey ${$profileStore.petName}"`;
+      voiceHint = `Heard: "${text.slice(0, 24)}..." • (Say ${wakeTarget})`;
       return;
     }
 
     // 4. Drop rapid identical duplicates within 2.0s (EchoGuard) — never drop wake-up when asleep!
-    const isRapidDuplicate =
-      text.toLowerCase() === lastHandledTranscript.toLowerCase() && now - lastTranscriptTime < 2000;
-    if (isRapidDuplicate && (isAwake || !wake.hasWakeWord)) {
+    if (echoGuard.isRapidDuplicate(text, isAwake, wake.hasWakeWord)) {
       console.log('[EchoGuard] Dropped rapid duplicate transcript:', text);
       return;
     }
 
-    lastHandledTranscript = text;
-    lastTranscriptTime = now;
-    if (source === 'webspeech') {
-      lastAcceptedWebSpeechAt = now;
-    }
+    echoGuard.recordAccepted(text, source);
 
     // If wake-word enforcement is enabled:
     if ($profileStore.wakeWordEnabled) {
@@ -974,61 +909,23 @@
   async function queryLMStudioDirect(transcript: string) {
     const targetUser = safeUserName($profileStore.userName, $profileStore.petName);
     const res = await queryLMStudioBackend(transcript, $profileStore.petName, targetUser);
-    if (res.ok && res.text) {
+    if (res.ok && (res.text || (res.actions && res.actions.length > 0))) {
       isConnected = true;
       lastModelSource = res.model;
 
-      // Check if model emitted [ACTION: web_search ...], [SEARCH ...], or [ADD_TASK "Find ..."]
-      const searchTagMatch =
-        res.text.match(/\[(?:ACTION:\s*web_search|SEARCH|WEB_SEARCH)(?:\s+([\s\S]*?))?\]/i) ||
-        res.text.match(/\[ADD_TASK:?\s*["']?((?:Find|Search|Look up|Check|Browse|Recommend)\s+[\s\S]*?)["']?\]/i);
-
-      if (searchTagMatch) {
-        let q = searchTagMatch[1] || transcript;
-        try {
-          const data = JSON.parse(q);
-          q = data.query || q;
-        } catch {
-          q = q.replace(/^["']|["']$/g, '');
-        }
-        handleWebSearchIntent(q);
+      if (dispatchModelTurnActions(res.actions, res.text, transcript, getBrainActionCallbacks())) {
         return;
       }
 
-      const actionMatch = res.text.match(/\[ACTION:\s*([a-zA-Z0-9_]+)(?:\s+([\s\S]*?))?\]/i);
-      if (actionMatch) {
-        const act = actionMatch[1];
-        if (act === 'capture_screen') {
-          let inter = false;
-          let prompt = transcript;
-          let auto = true;
-          try {
-            const data = JSON.parse(actionMatch[2] || '{}');
-            inter = data.interactive ?? false;
-            prompt = data.prompt || prompt;
-            if (data.autoAnalyze !== undefined) auto = data.autoAnalyze;
-          } catch {}
-          handleCaptureScreen(inter, auto ? prompt : undefined);
-          return;
-        } else if (act === 'web_fetch') {
-          let u = '';
-          try {
-            const data = JSON.parse(actionMatch[2] || '{}');
-            u = data.url || '';
-          } catch {}
-          if (u) {
-            handleWebFetchIntent(u);
-            return;
-          }
-        }
-      }
-
-      statusText = fixSelfAddressing(
+      const cleaned = fixSelfAddressing(
         res.text.replace(/\[(?:ACTION|[A-Z_]+):?[\s\S]*?\]/gi, '').trim(),
         $profileStore.petName,
         $profileStore.userName
       );
-      speakCompanion(statusText);
+      if (cleaned) {
+        statusText = cleaned;
+        speakCompanion(statusText);
+      }
       mood.setHappy();
       return;
     }
@@ -1048,12 +945,39 @@
     speakCompanion(statusText);
   }
 
+  let sttFallbackTimer: number | null = null;
+  function clearPendingSttFallback() {
+    if (sttFallbackTimer) {
+      clearTimeout(sttFallbackTimer);
+      sttFallbackTimer = null;
+    }
+  }
+
+  async function transcribeAudioViaHttp(audio: Float32Array): Promise<string> {
+    try {
+      const pet = encodeURIComponent($profileStore.petName || 'Mochi');
+      const resp = await fetch(`http://localhost:8765/api/stt?sample_rate=16000&pet_name=${pet}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/octet-stream' },
+        body: audio.slice().buffer,
+      });
+      if (!resp.ok) return '';
+      const data = await resp.json();
+      return typeof data?.text === 'string' ? data.text.trim() : '';
+    } catch {
+      return '';
+    }
+  }
+
+  $: speechRecognizer?.setEnabled?.(shouldUseWebSpeech($profileStore.sttEngine || 'auto'));
+
   function setupVoiceInput() {
-    // 1. Web Speech Recognizer for accurate English words (Hey Matcha, Add task, etc.)
+    // 1. Web Speech Recognizer (active on macOS/auto, or if user forces Web Speech; disabled on Windows/auto)
     speechRecognizer = createSpeechRecognizer({
       onTranscript: (t) => handleSpeechTranscript(t, 'webspeech'),
       // `isListening` is driven by VAD (actual speech activity), not by the recognizer being armed
       onListeningChange: () => {},
+      sttEngine: $profileStore.sttEngine || 'auto',
     });
     speechRecognizer?.start();
 
@@ -1072,7 +996,7 @@
           window.speechSynthesis.cancel();
           audioPlayer.bargeIn(ws);
           isSpeaking.set(false);
-          lastCompanionSpokeTime = 0;
+          echoGuard.resetLastSpokeTime();
           speechStartedAsBargeIn = true;
         } else {
           speechStartedAsBargeIn = false;
@@ -1090,26 +1014,41 @@
         if (isAwake || !$profileStore.wakeWordEnabled) {
           voiceHint = `✨ Awake • Listening (${$profileStore.wakeWordTimeoutSeconds || 10}s window)`;
         } else {
-          const wakeHintName =
-            $profileStore.petName.toLowerCase() === 'mochi'
-              ? 'Mochi" (or "Hey Matcha'
-              : $profileStore.petName;
-          voiceHint = `Say "Hey ${wakeHintName}" or type below!`;
+          voiceHint = formatIdleWakeHint($profileStore.petName);
         }
         // Suppress VAD audio if it occurred during pet speaking (room echo suppression)
         const isBarge = speechStartedAsBargeIn;
         speechStartedAsBargeIn = false;
-        if (!isBarge && (isCompanionSpeaking || (Date.now() - lastCompanionSpokeTime < 800))) {
+        if (!isBarge && (isCompanionSpeaking || (Date.now() - echoGuard.lastCompanionSpokeTime < 800))) {
           return;
         }
+        clearPendingSttFallback();
         if (ws && ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ type: 'audio_start' }));
+          const sentAt = Date.now();
+          ws.send(JSON.stringify({ type: 'audio_start', pet_name: $profileStore.petName }));
           const chunkSize = 1280;
           for (let i = 0; i < audio.length; i += chunkSize) {
             const slice = audio.slice(i, i + chunkSize);
             ws.send(slice.buffer);
           }
-          ws.send(JSON.stringify({ type: 'audio_end' }));
+          ws.send(JSON.stringify({ type: 'audio_end', pet_name: $profileStore.petName }));
+
+          // Fallback to HTTP /api/stt if WebSocket doesn't return a transcript within 6s
+          sttFallbackTimer = window.setTimeout(async () => {
+            sttFallbackTimer = null;
+            if (Date.now() - echoGuard.lastAcceptedWebSpeechAt > 2500 && echoGuard.lastTranscriptTime < sentAt) {
+              const heard = await transcribeAudioViaHttp(audio);
+              if (heard) {
+                handleSpeechTranscript(heard, 'whisper');
+              }
+            }
+          }, 6000);
+        } else {
+          void transcribeAudioViaHttp(audio).then((heard) => {
+            if (heard && Date.now() - echoGuard.lastAcceptedWebSpeechAt > 2500) {
+              handleSpeechTranscript(heard, 'whisper');
+            }
+          });
         }
       },
     });
@@ -1181,6 +1120,10 @@
     invokeTauri('hide_pet_window');
   }
 
+  function quitApp() {
+    invokeTauri('quit_app');
+  }
+
   function toggleListening() {
     if (micEnabled) {
       vadController?.pause();
@@ -1233,7 +1176,7 @@
     }
   }
 
-  function openAssistantTab(tab: 'notes' | 'tasks' | 'focus' | 'wardrobe' | 'wellness' | 'ideate' | 'web' | 'mood' | 'settings') {
+  function openAssistantTab(tab: 'notes' | 'tasks' | 'focus' | 'wardrobe' | 'wellness' | 'ideate' | 'web' | 'mood' | 'memory' | 'settings') {
     activeAssistantTab = tab;
     showAssistantDrawer = true;
     showStats = false;
@@ -1375,6 +1318,8 @@
     soundscapeStore.stop();
     window.removeEventListener('focus', handleFocus);
     window.removeEventListener('paste', handleWindowPaste);
+    clearPendingReply();
+    clearPendingSttFallback();
     if (wsReconnectTimer) {
       clearTimeout(wsReconnectTimer);
       wsReconnectTimer = null;
@@ -1542,7 +1487,7 @@
         <button class="icon-btn" on:click={() => openAssistantTab('settings')} title="Settings & Voice ⚙️">
           ⚙️
         </button>
-        <button class="icon-btn" on:click={hideWindow} title="Minimize to Tray (Cmd+Shift+P to summon)">
+        <button class="icon-btn" on:click={quitApp} title="Quit Mochi Pet">
           ✕
         </button>
       </div>
@@ -1744,6 +1689,9 @@
       </button>
       <button class="assist-pill" on:click={() => openAssistantTab('web')} title="Search Web & Fetch URLs">
         🌐 Web
+      </button>
+      <button class="assist-pill" on:click={() => openAssistantTab('settings')} title="Settings & Voice ⚙️">
+        ⚙️ Settings
       </button>
     </div>
 

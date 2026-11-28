@@ -28,12 +28,11 @@ import urllib.error
 import urllib.request
 import urllib.parse
 import base64
-import html as html_lib
 from typing import Optional, Tuple, Dict, Any, List
 
 try:
     import uvicorn
-    from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Response
+    from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect, Response
     from fastapi.middleware.cors import CORSMiddleware
 except ImportError:
     print("FastAPI and Uvicorn are required. Install with: pip install fastapi 'uvicorn[standard]'")
@@ -148,6 +147,18 @@ def _get_whisper():
 _WHISPER_JUNK = {"you", "thank you", "thanks for watching", "bye", ".", "thank you.", "you."}
 
 
+def _sanitize_pet_name(name: str) -> str:
+    cleaned = re.sub(r"[\u200b-\u200d\ufeff\ufe0e\ufe0f]", "", str(name or "")).strip()
+    return cleaned or "Mochi"
+
+
+def _build_whisper_initial_prompt(pet_name: str) -> str:
+    clean_pet = _sanitize_pet_name(pet_name)
+    if clean_pet.lower() in ("mochi", "matcha"):
+        return "Hey Mochi! Hey Matcha! Talking to Mochi and Matcha."
+    return f"Hey {clean_pet}! Hi {clean_pet}! {clean_pet}, wake up! Talking to {clean_pet}."
+
+
 def transcribe_float32_pcm(raw: bytes, sample_rate: int = 16000, pet_name: str = "") -> str:
     """Transcribe little-endian Float32 mono PCM (from the browser VAD) to text."""
     try:
@@ -174,12 +185,8 @@ def transcribe_float32_pcm(raw: bytes, sample_rate: int = 16000, pet_name: str =
         gain = min(0.75 / peak, 12.0)
         audio = np.clip(audio * gain, -1.0, 1.0)
 
-    # Bias recognition toward the companion's names ("Mochi", "Matcha", and custom pet_name)
-    companion_names = {pet_name.strip()} if pet_name and pet_name.strip() else set()
-    companion_names.add("Mochi")
-    companion_names.add("Matcha")
-    names_str = ", ".join(sorted(companion_names))
-    initial_prompt = f"Hey Matcha! Hey Mochi! Talking to {names_str}."
+    # Bias recognition toward the active companion name (and defaults when Mochi/Matcha)
+    initial_prompt = _build_whisper_initial_prompt(pet_name)
 
     # Short clips (< 4s) are already speech-segmented by client VAD; running a second
     # aggressive VAD filter inside faster-whisper can clip short wake phrases ("Hey Matcha").
@@ -320,6 +327,126 @@ def extract_actions_and_clean(content: str, user_name: str, pet_name: str) -> Tu
 
     return clean_text, action, pet_mood
 
+MOCHI_TOOLS_PY = [
+    {
+        "type": "function",
+        "function": {
+            "name": "add_task",
+            "description": "Add a personal to-do item. Never use for web searches or questions.",
+            "parameters": {
+                "type": "object",
+                "properties": {"text": {"type": "string"}},
+                "required": ["text"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "complete_task",
+            "description": "Mark a task on the user's to-do list as completed.",
+            "parameters": {
+                "type": "object",
+                "properties": {"text": {"type": "string"}},
+                "required": ["text"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "log_water",
+            "description": "Log that the user drank a glass of water.",
+            "parameters": {"type": "object", "properties": {"amount": {"type": "number"}}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "log_stretch",
+            "description": "Log a posture or stretch break.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "save_idea",
+            "description": "Save a creative idea to the Ideas list.",
+            "parameters": {
+                "type": "object",
+                "properties": {"content": {"type": "string"}},
+                "required": ["content"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "log_mood",
+            "description": "Log the user's mood check-in.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "mood": {"type": "string", "enum": ["great", "calm", "tired", "stressed", "overwhelmed"]},
+                    "note": {"type": "string"},
+                },
+                "required": ["mood"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "web_search",
+            "description": "Search the internet for facts, news, weather, places, or restaurants.",
+            "parameters": {
+                "type": "object",
+                "properties": {"query": {"type": "string"}},
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "web_fetch",
+            "description": "Fetch and read a webpage URL.",
+            "parameters": {
+                "type": "object",
+                "properties": {"url": {"type": "string"}},
+                "required": ["url"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "capture_screen",
+            "description": "Inspect what is on the user's screen, desktop, code, or error.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "autoAnalyze": {"type": "boolean"},
+                    "prompt": {"type": "string"},
+                },
+            },
+        },
+    },
+]
+
+_unsupported_tool_models = set()
+
+
+def _normalize_tool_action(act_name: str, act_data: Dict[str, Any]) -> Dict[str, Any]:
+    name = act_name.lower()
+    if name == "add_task":
+        task_text = str(act_data.get("text") or "")
+        if re.match(r"^(?:find|search|look up|check|browse|recommend)\s+", task_text, re.IGNORECASE):
+            return {"action": "web_search", "data": {"query": task_text.strip()}}
+    return {"action": name, "data": act_data}
+
+
 def query_lm_studio_sync(
     prompt: str,
     user_name: str,
@@ -329,7 +456,7 @@ def query_lm_studio_sync(
     api_key: Optional[str] = None,
     model_name: Optional[str] = None,
 ) -> Tuple[str, Optional[Dict[str, Any]], str]:
-    """Queries OpenAI-compatible chat completion endpoint (local LM Studio, Ollama, or 3rd party API)."""
+    """Queries OpenAI-compatible chat completion endpoint with structured tool calling + tag fallback."""
     target_user = safe_user_name(user_name, pet_name)
     target_url = (base_url or args.lm_studio_url).rstrip("/")
     target_model = model_name or args.model
@@ -342,18 +469,10 @@ def query_lm_studio_sync(
         f"You must greet them back as 'Hi {target_user}!' — NEVER call the human {pet_name}!\n"
         f"Guidelines:\n"
         f"1. Reply with 1 short, cheerful, loving sentence speaking directly to {target_user}.\n"
-        f"2. If {target_user} is just greeting you or chatting, NEVER output an action tag.\n"
-        f"3. Only append an action tag [ACTION: <action_name> <json>] if {target_user} specifically asks to:\n"
-        f"   - Add a task: [ACTION: add_task {{\"text\": \"...\"}}]\n"
-        f"   - Complete a task: [ACTION: complete_task {{\"text\": \"...\"}}]\n"
-        f"   - Log water: [ACTION: log_water]\n"
-        f"   - Log stretch: [ACTION: log_stretch]\n"
-        f"   - Save an idea: [ACTION: save_idea {{\"content\": \"...\"}}]\n"
-        f"   - Log mood / wrap up work: [ACTION: log_mood {{\"mood\": \"great|calm|tired|stressed|overwhelmed\", \"note\": \"...\"}}]\n"
-        f"   - Search internet/web: [ACTION: web_search {{\"query\": \"...\"}}]\n"
-        f"   - Fetch / read a webpage: [ACTION: web_fetch {{\"url\": \"...\"}}]\n"
-        f"   - Inspect / look at screen, desktop, code or errors: [ACTION: capture_screen {{\"autoAnalyze\": true, \"prompt\": \"...\"}}]\n"
-        f"4. SEARCH VS TASKS: When {target_user} asks to find information, places, restaurants, news, facts, or questions needing web knowledge (e.g. 'find me fancy restaurant in bogor'), you MUST search the internet: [ACTION: web_search {{\"query\": \"<search query>\"}}]. NEVER output [ADD_TASK ...] for questions, searches, or place/restaurant requests!\n"
+        f"2. If {target_user} is just greeting you or chatting, do not call any tools.\n"
+        f"3. Use the provided tools when {target_user} asks to add/complete tasks, log water/stretch/mood, "
+        f"save an idea, search the web, fetch a webpage, or inspect their screen.\n"
+        f"4. Never add a search question as a task — call web_search instead.\n"
     )
 
     messages = [
@@ -366,33 +485,68 @@ def query_lm_studio_sync(
             messages.append(h)
     messages.append({"role": "user", "content": prompt})
 
-    payload = {
-        "model": target_model,
-        "messages": messages,
-        "max_tokens": 90,
-        "temperature": 0.7,
-    }
-
     headers = {
         "Content-Type": "application/json",
         "User-Agent": "MochiPet/1.0",
     }
     if api_key and api_key.strip():
-        # Sanitize against CRLF injection
         safe_key = "".join(c for c in api_key.strip() if ord(c) >= 32 and ord(c) != 127)
         headers["Authorization"] = f"Bearer {safe_key}"
 
-    req = urllib.request.Request(
-        f"{target_url}/chat/completions",
-        data=json.dumps(payload).encode("utf-8"),
-        headers=headers,
-    )
+    model_key = f"{target_url}::{target_model}"
+    use_tools = model_key not in _unsupported_tool_models
 
-    with urllib.request.urlopen(req, timeout=30.0) as resp:
-        res_data = json.loads(resp.read().decode("utf-8"))
-        raw_text = res_data["choices"][0]["message"]["content"]
-        clean_text, action, mood = extract_actions_and_clean(raw_text, target_user, pet_name)
-        return clean_text, action, mood
+    def _do_request(with_tools: bool) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "model": target_model,
+            "messages": messages,
+            "max_tokens": 90,
+            "temperature": 0.7,
+        }
+        if with_tools:
+            payload["tools"] = MOCHI_TOOLS_PY
+            payload["tool_choice"] = "auto"
+        req = urllib.request.Request(
+            f"{target_url}/chat/completions",
+            data=json.dumps(payload).encode("utf-8"),
+            headers=headers,
+        )
+        with urllib.request.urlopen(req, timeout=30.0) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    try:
+        res_data = _do_request(use_tools)
+    except urllib.error.HTTPError as e:
+        if use_tools and e.code == 400:
+            _unsupported_tool_models.add(model_key)
+            res_data = _do_request(False)
+        else:
+            raise
+
+    msg = res_data["choices"][0]["message"]
+    raw_text = msg.get("content") or ""
+    clean_text, action, mood = extract_actions_and_clean(raw_text, target_user, pet_name)
+
+    tool_calls = msg.get("tool_calls") or []
+    if tool_calls and not action:
+        tc = tool_calls[0]
+        fn = tc.get("function") or {}
+        fn_name = fn.get("name") or ""
+        raw_args = fn.get("arguments") or "{}"
+        try:
+            parsed_args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+        except Exception:
+            parsed_args = {}
+        if fn_name:
+            action = _normalize_tool_action(fn_name, parsed_args if isinstance(parsed_args, dict) else {})
+            if not raw_text.strip():
+                clean_text, _, mood = extract_actions_and_clean(
+                    f"[ACTION: {action['action']} {json.dumps(action.get('data', {}))}]",
+                    target_user,
+                    pet_name,
+                )
+
+    return clean_text, action, mood
 
 async def handle_client_ws(ws: WebSocket):
     global lm_studio_available
@@ -428,7 +582,8 @@ async def handle_client_ws(ws: WebSocket):
 
                     if msg_type == "handshake":
                         user_name = payload.get("user_name") or user_name
-                        pet_name = payload.get("pet_name") or pet_name
+                        if payload.get("pet_name"):
+                            pet_name = _sanitize_pet_name(payload.get("pet_name"))
                         print(f"[Mochi Server] Handshake: Companion '{pet_name}' with user '{safe_user_name(user_name, pet_name)}'")
                         continue
 
@@ -444,7 +599,8 @@ async def handle_client_ws(ws: WebSocket):
                             continue
 
                         user_name = payload.get("user_name") or user_name
-                        pet_name = payload.get("pet_name") or pet_name
+                        if payload.get("pet_name"):
+                            pet_name = _sanitize_pet_name(payload.get("pet_name"))
                         target_user = safe_user_name(user_name, pet_name)
 
                         now = time.time()
@@ -523,8 +679,12 @@ async def handle_client_ws(ws: WebSocket):
                     elif msg_type == "audio_start":
                         current_barge_in = False
                         audio_buffer = []
+                        if payload.get("pet_name"):
+                            pet_name = _sanitize_pet_name(payload.get("pet_name"))
 
                     elif msg_type == "audio_end":
+                        if payload.get("pet_name"):
+                            pet_name = _sanitize_pet_name(payload.get("pet_name"))
                         if current_barge_in:
                             continue
                         raw_audio = b"".join(audio_buffer)
@@ -679,322 +839,35 @@ async def api_chat(payload: dict):
         "source": "fallback",
     }
 
-def decode_bing_url_py(raw_url: str) -> str:
-    try:
-        clean_url = raw_url.replace("&amp;", "&")
-        parsed = urllib.parse.urlparse(clean_url)
-        qs = urllib.parse.parse_qs(parsed.query)
-        u_val = qs.get("u", [""])[0]
-        if u_val.startswith("a1"):
-            b64 = u_val[2:]
-            b64 += "=" * (-len(b64) % 4)
-            return base64.urlsafe_b64decode(b64).decode("utf-8", errors="ignore")
-    except Exception:
-        pass
-    return raw_url
-
-def is_result_relevant_py(query: str, title: str, snippet: str) -> bool:
-    q_lower = query.lower()
-    text = f"{title} {snippet}".lower()
-    stop_words = {
-        "the", "a", "an", "is", "are", "was", "were", "in", "on", "at", "for", "to", "of",
-        "and", "or", "from", "with", "by", "what", "where", "who", "when", "how", "find",
-        "search", "me", "some", "can", "you", "please", "help", "about", "di", "yang",
-        "dan", "ke", "dari", "ini", "itu", "ada", "untuk", "pada", "adalah"
-    }
-    tokens = [t for t in re.split(r'[^a-zA-Z0-9]+', q_lower) if len(t) >= 3 and t not in stop_words]
-    if not tokens:
-        return True
-    return any(t in text for t in tokens)
-
-def search_bing_py(query: str, max_results: int = 5) -> List[Dict[str, str]]:
-    results = []
-    try:
-        encoded = urllib.parse.quote(query.strip())
-        url = f"https://www.bing.com/search?q={encoded}&setlang=en"
-        req = urllib.request.Request(
-            url,
-            headers={
-                "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-                "Accept-Language": "en-US,en;q=0.9",
-            },
-        )
-        with urllib.request.urlopen(req, timeout=8.0) as resp:
-            content = resp.read().decode("utf-8", errors="ignore")
-            items = re.findall(r'<li class="b_algo"[^>]*>(.*?)</li>', content, re.DOTALL)
-            for item in items:
-                if len(results) >= max_results:
-                    break
-                tm = re.search(r'<h2><a[^>]+href="([^"]+)"[^>]*>(.*?)</a></h2>', item)
-                sm = re.search(r'<div class="b_caption"><p[^>]*>(.*?)</p>', item)
-                if tm:
-                    raw_href = tm.group(1)
-                    clean_link = decode_bing_url_py(raw_href)
-                    clean_title = html_lib.unescape(re.sub(r'<[^>]+>', '', tm.group(2))).strip()
-                    clean_snippet = html_lib.unescape(re.sub(r'<[^>]+>', '', sm.group(1))).strip() if sm else ""
-                    if clean_title and is_result_relevant_py(query, clean_title, clean_snippet):
-                        results.append({
-                            "title": clean_title,
-                            "url": clean_link,
-                            "snippet": clean_snippet,
-                        })
-    except Exception as e:
-        print(f"[Mochi Server] Bing search error: {e}")
-    return results
-
-def search_google_news_py(query: str, max_results: int = 5) -> List[Dict[str, str]]:
-    results = []
-    seen = set()
-    clean_q = re.sub(r'^(?:find|search|look up|show me|tell me|can you find)\s+', '', query, flags=re.IGNORECASE).strip()
-
-    queries_to_try = [clean_q]
-    alt = re.sub(r'\b(fancy|best|top|recommended|good)\b', '', clean_q, flags=re.IGNORECASE).strip()
-    alt = re.sub(r'\s+', ' ', alt)
-    if alt and alt.lower() != clean_q.lower():
-        queries_to_try.append(alt)
-
-    for q_try in queries_to_try:
-        for hl, gl, ceid in [("en-US", "US", "US:en"), ("id", "ID", "ID:id")]:
-            url = f"https://news.google.com/rss/search?q={urllib.parse.quote(q_try)}&hl={hl}&gl={gl}&ceid={ceid}"
-            try:
-                req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-                with urllib.request.urlopen(req, timeout=5.0) as resp:
-                    data = resp.read()
-                    import xml.etree.ElementTree as ET
-                    root = ET.fromstring(data)
-                    for it in root.findall('.//item'):
-                        title = (it.find('title').text or '').strip() if it.find('title') is not None else ''
-                        link = (it.find('link').text or '').strip() if it.find('link') is not None else ''
-                        pubDate = (it.find('pubDate').text or '').strip() if it.find('pubDate') is not None else ''
-                        desc = (it.find('description').text or '').strip() if it.find('description') is not None else ''
-                        desc_clean = re.sub(r'<[^>]+>', '', html_lib.unescape(desc)).strip()
-                        desc_clean = re.sub(r'\s+', ' ', desc_clean)
-                        if title and title not in seen:
-                            seen.add(title)
-                            snip = f"{desc_clean} ({pubDate})" if pubDate else desc_clean
-                            results.append({
-                                "title": title,
-                                "url": link,
-                                "snippet": snip[:250],
-                            })
-                        if len(results) >= max_results:
-                            break
-            except Exception:
-                pass
-            if len(results) >= max_results:
-                break
-        if len(results) >= max_results:
-            break
-    return results
-
-def search_osm_places_py(query: str, max_results: int = 5) -> List[Dict[str, str]]:
-    clean = re.sub(r'^(?:find|search|recommend|look up)\s+', '', query, flags=re.IGNORECASE).strip()
-    clean = re.sub(r'\b(fancy|best|top|fine dining)\b', '', clean, flags=re.IGNORECASE).strip()
-    clean = re.sub(r'\s+', ' ', clean)
-    if not clean:
-        return []
-    url = f"https://nominatim.openstreetmap.org/search?q={urllib.parse.quote(clean)}&format=json&limit={max_results}"
-    results = []
-    try:
-        req = urllib.request.Request(url, headers={"User-Agent": "MochiDesktopCompanion/1.0"})
-        with urllib.request.urlopen(req, timeout=5.0) as resp:
-            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
-            for item in data:
-                name = item.get("display_name", "")
-                t = item.get("type", "place")
-                lat = item.get("lat", "")
-                lon = item.get("lon", "")
-                results.append({
-                    "title": f"{item.get('name') or clean.title()} ({t})",
-                    "url": f"https://www.openstreetmap.org/?mlat={lat}&mlon={lon}",
-                    "snippet": f"Venue/Location: {name}",
-                })
-                if len(results) >= max_results:
-                    break
-    except Exception:
-        pass
-    return results
-
-def check_weather_py(city: str) -> Optional[Dict[str, str]]:
-    try:
-        clean_city = city.strip()
-        if not clean_city:
-            return None
-        encoded = urllib.parse.quote(clean_city)
-        url = f"https://wttr.in/{encoded}?format=%l:+%C+%t+(Humidity:+%h,+Wind:+%w)"
-        req = urllib.request.Request(url, headers={"User-Agent": "curl/7.68.0"})
-        with urllib.request.urlopen(req, timeout=5.0) as resp:
-            text = resp.read().decode("utf-8", errors="ignore").strip()
-            if text and "Unknown location" not in text and "<html" not in text:
-                return {
-                    "title": f"Live Weather for {clean_city}",
-                    "url": f"https://wttr.in/{encoded}",
-                    "snippet": text,
-                }
-    except Exception:
-        pass
-    return None
-
-def search_wikipedia_py(query: str, max_results: int = 5) -> List[Dict[str, str]]:
-    results = []
-    try:
-        encoded = urllib.parse.quote(query.strip())
-        # First try full-text search
-        url = f"https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch={encoded}&utf8=&format=json&srlimit={max_results}"
-        req = urllib.request.Request(url, headers={"User-Agent": "MochiCompanion/1.0"})
-        with urllib.request.urlopen(req, timeout=6.0) as resp:
-            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
-            hits = data.get("query", {}).get("search", [])
-            for hit in hits:
-                title = hit.get("title", "")
-                snippet_raw = hit.get("snippet", "")
-                snip = html_lib.unescape(re.sub(r'<[^>]+>', '', snippet_raw)).strip()
-                if title:
-                    wiki_url = f"https://en.wikipedia.org/wiki/{urllib.parse.quote(title.replace(' ', '_'))}"
-                    results.append({
-                        "title": title,
-                        "url": wiki_url,
-                        "snippet": snip,
-                    })
-    except Exception:
-        pass
-
-    if not results:
+@app.post("/api/stt")
+async def api_stt(request: Request, sample_rate: int = 16000, pet_name: str = "Mochi"):
+    """HTTP fallback for transcribing Float32 mono PCM audio via faster-whisper."""
+    content_type = (request.headers.get("content-type") or "").lower()
+    raw_audio = b""
+    if "application/json" in content_type:
         try:
-            encoded = urllib.parse.quote(query.strip())
-            url = f"https://en.wikipedia.org/w/api.php?action=opensearch&search={encoded}&limit={max_results}&namespace=0&format=json"
-            req = urllib.request.Request(url, headers={"User-Agent": "MochiCompanion/1.0"})
-            with urllib.request.urlopen(req, timeout=6.0) as resp:
-                data = json.loads(resp.read().decode("utf-8", errors="ignore"))
-                if isinstance(data, list) and len(data) >= 4:
-                    titles = data[1] or []
-                    snippets = data[2] or []
-                    links = data[3] or []
-                    for i in range(min(len(titles), len(links))):
-                        results.append({
-                            "title": titles[i],
-                            "url": links[i],
-                            "snippet": snippets[i] if i < len(snippets) else "",
-                        })
+            payload = await request.json()
         except Exception:
-            pass
-    return results
+            payload = {}
+        b64 = payload.get("audio_base64") or ""
+        sample_rate = int(payload.get("sample_rate") or sample_rate)
+        pet_name = payload.get("pet_name") or pet_name
+        if b64:
+            try:
+                raw_audio = base64.b64decode(b64)
+            except Exception:
+                raw_audio = b""
+    else:
+        raw_audio = await request.body()
 
-def fetch_web_page_py(url: str, max_chars: int = 3500) -> Dict[str, Any]:
+    if not raw_audio:
+        return {"ok": False, "text": "", "error": "empty_audio"}
+
     try:
-        parsed = urllib.parse.urlparse(url)
-        if parsed.scheme.lower() not in ("http", "https"):
-            return {
-                "url": url,
-                "title": url,
-                "content": "Only http and https protocols are permitted",
-                "length": 0,
-                "status": 400,
-            }
-        host = (parsed.hostname or "").lower()
-        if not host or host in ("localhost", "127.0.0.1", "::1") or host.startswith("127."):
-            return {
-                "url": url,
-                "title": url,
-                "content": "Requests to local host addresses are not allowed",
-                "length": 0,
-                "status": 400,
-            }
-        req = urllib.request.Request(
-            url,
-            headers={
-                "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-            },
-        )
-        with urllib.request.urlopen(req, timeout=12.0) as resp:
-            raw_html = resp.read().decode("utf-8", errors="ignore")
-            title_m = re.search(r"(?is)<title[^>]*>(.*?)</title>", raw_html)
-            title = html_lib.unescape(title_m.group(1)).strip() if title_m else url
-
-            no_scripts = re.sub(r"(?is)<(script|style|noscript|svg|header|footer|nav|aside)[^>]*>.*?</\1>", " ", raw_html)
-            with_breaks = re.sub(r"(?i)<(br|p|div|h[1-6]|li|tr)[^>]*>", "\n", no_scripts)
-            no_tags = re.sub(r"<[^>]+>", " ", with_breaks)
-            decoded = html_lib.unescape(no_tags)
-
-            s1 = re.sub(r"[ \t]+", " ", decoded)
-            clean_text = re.sub(r"\n\s*\n+", "\n", s1).strip()
-
-            if len(clean_text) > max_chars:
-                clean_text = clean_text[:max_chars] + "... [content truncated]"
-
-            return {
-                "url": url,
-                "title": title,
-                "content": clean_text,
-                "length": len(clean_text),
-                "status": 200,
-            }
+        heard = await asyncio.to_thread(transcribe_float32_pcm, raw_audio, sample_rate, _sanitize_pet_name(pet_name))
+        return {"ok": True, "text": heard}
     except Exception as e:
-        return {
-            "url": url,
-            "title": url,
-            "content": f"Failed to fetch {url}: {e}",
-            "length": 0,
-            "status": 500,
-        }
-
-@app.post("/api/web/search")
-async def api_web_search(payload: dict):
-    query = (payload.get("query") or "").strip()
-    max_results = payload.get("max_results") or 5
-    if not query:
-        return {"query": "", "results": [], "source": "none"}
-
-    lower = query.lower()
-    if lower.startswith("weather in ") or lower.startswith("weather ") or lower.startswith("cuaca di ") or lower.startswith("cuaca "):
-        city = query.replace("weather in ", "").replace("weather ", "").replace("cuaca di ", "").replace("cuaca ", "").strip()
-        w = check_weather_py(city)
-        if w:
-            return {"query": query, "results": [w], "source": "weather"}
-
-    # 1. News / latest / releases / cars / updates
-    is_news = any(k in lower for k in [
-        "latest", "news", "released", "release", "launch", "launched", "today", "yesterday",
-        "update", "berita", "terbaru", "rilis", "mobil", "car", "honda", "toyota", "presiden"
-    ])
-    if is_news:
-        news = search_google_news_py(query, max_results)
-        if news:
-            return {"query": query, "results": news, "source": "google_news"}
-
-    # 2. Dining / places / venues
-    is_places = any(k in lower for k in [
-        "restaurant", "resto", "makan", "cafe", "kafe", "food", "hotel", "wisata",
-        "kuliner", "dining", "place", "tempat", "bogor", "jakarta", "bandung", "bali"
-    ])
-    if is_places:
-        news_places = search_google_news_py(query, max_results)
-        osm_places = search_osm_places_py(query, max_results)
-        combined = (news_places + osm_places)[:max_results]
-        if combined:
-            return {"query": query, "results": combined, "source": "places_and_news"}
-
-    # 3. Google News general
-    news = search_google_news_py(query, max_results)
-    if news:
-        return {"query": query, "results": news, "source": "google_news"}
-
-    # 4. Bing with relevance verification
-    results = search_bing_py(query, max_results)
-    if results:
-        return {"query": query, "results": results, "source": "bing"}
-
-    # 5. Wikipedia full-text fallback
-    wiki = search_wikipedia_py(query, max_results)
-    return {"query": query, "results": wiki, "source": "wikipedia"}
-
-@app.post("/api/web/fetch")
-async def api_web_fetch(payload: dict):
-    url = (payload.get("url") or "").strip()
-    max_chars = payload.get("max_chars") or 3500
-    if not url:
-        return {"url": "", "title": "", "content": "No URL provided", "length": 0, "status": 400}
-    return fetch_web_page_py(url, max_chars)
+        return {"ok": False, "text": "", "error": str(e)}
 
 @app.get("/health")
 def health():
@@ -1006,6 +879,8 @@ def health():
         "models": detected_models,
         "lm_studio_connected": lm_studio_available,
         "lm_studio_url": args.lm_studio_url,
+        "whisper_ready": _whisper_model is not None,
+        "tts_ready": HAS_EDGE_TTS,
     }
 
 if __name__ == "__main__":

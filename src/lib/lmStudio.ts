@@ -1,8 +1,10 @@
 import { profileStore } from './profile';
 import { memoryStore, formatMemoriesForPrompt, extractMemoryHeuristic } from './memory';
 import { activeAppStore } from './osContext';
+import { MOCHI_TOOLS, extractActionsFromMessage, type ModelAction } from './tools';
 
 const MOCHI_SERVER_HTTP = 'http://localhost:8765';
+const unsupportedToolModels = new Set<string>();
 
 export interface ModelQueryOptions {
   mode?: 'local' | 'api';
@@ -233,11 +235,87 @@ export async function queryLMStudioBackend(
   systemOverride?: string,
   maxTokens = 90,
   options?: ModelQueryOptions
-): Promise<{ ok: boolean; text: string; model: string }> {
+): Promise<{ ok: boolean; text: string; model: string; actions?: ModelAction[]; mood?: string }> {
   const cfg = resolveModelConfig(options);
   const targetUser = safeUserName(userName, petName);
 
-  // 1. Try Mochi Python Server (/api/chat) if no custom systemOverride
+  // 1. Primary path: Tauri Rust backend (zero CORS, direct tool calling, keeps API keys in-app)
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+
+    // Extract and learn memories in background
+    try {
+      extractMemoryHeuristic(prompt);
+    } catch {}
+
+    const relevantMems = memoryStore.getRelevantMemories(prompt, 3);
+    const memPromptBlock = formatMemoriesForPrompt(relevantMems);
+    const activeApp = activeAppStore.getCurrentApp();
+    const appPromptBlock =
+      activeApp && activeApp.appName !== 'Desktop'
+        ? `\n[User's Active Window: ${activeApp.appName} - "${activeApp.windowTitle || 'Active'}"]\n`
+        : '';
+
+    const sysPrompt =
+      systemOverride ||
+      `Your name is ${petName}. You are a sweet, cute desktop companion for ${targetUser}. CRITICAL: Your name is ${petName}, and the human's name is ${targetUser}. When ${targetUser} says 'Hey ${petName}', greet them back as 'Hi ${targetUser}!' — NEVER call the human ${petName}! Reply in 1 short, cheerful sentence. Use the provided tools ONLY when ${targetUser} explicitly wants an action (add/complete task, log water/stretch/mood, start focus, save note/idea, search the web, fetch a URL, or inspect their screen). Never add a search question as a task — call web_search instead.\n${memPromptBlock}${appPromptBlock}`;
+
+    const messages = [
+      { role: 'system', content: sysPrompt },
+      { role: 'user', content: `Hey ${petName}!` },
+      {
+        role: 'assistant',
+        content: `Hi ${targetUser}! I'm ${petName}, so happy to be here with you!`,
+      },
+      { role: 'user', content: prompt },
+    ];
+
+    const modelKey = `${cfg.baseUrl}::${cfg.model}`;
+    const canTryTools = !systemOverride && !unsupportedToolModels.has(modelKey);
+
+    const buildPayload = (withTools: boolean) => ({
+      model: cfg.model,
+      messages,
+      max_tokens: maxTokens,
+      temperature: 0.7,
+      ...(withTools ? { tools: MOCHI_TOOLS, tool_choice: 'auto' } : {}),
+    });
+
+    let raw = await invoke<string>('lm_studio_chat', {
+      payloadJson: JSON.stringify(buildPayload(canTryTools)),
+      baseUrl: cfg.baseUrl,
+      apiKey: cfg.apiKey || null,
+    });
+    let data = JSON.parse(raw);
+
+    // Gracefully fall back if a local model rejects OpenAI `tools` schema
+    if (data?.error && canTryTools) {
+      unsupportedToolModels.add(modelKey);
+      raw = await invoke<string>('lm_studio_chat', {
+        payloadJson: JSON.stringify(buildPayload(false)),
+        baseUrl: cfg.baseUrl,
+        apiKey: cfg.apiKey || null,
+      });
+      data = JSON.parse(raw);
+    }
+
+    const message = data.choices?.[0]?.message;
+    if (message && (message.content || (Array.isArray(message.tool_calls) && message.tool_calls.length > 0))) {
+      const parsed = extractActionsFromMessage(message, petName, targetUser, fixSelfAddressing);
+      const prefix = cfg.mode === 'api' ? 'API' : 'LM Studio';
+      return {
+        ok: true,
+        text: parsed.cleanText,
+        model: `${prefix} (${data.model || cfg.model})`,
+        actions: parsed.actions,
+        mood: parsed.mood,
+      };
+    }
+  } catch (e) {
+    console.warn('Tauri model query error, trying companion server fallback:', e);
+  }
+
+  // 2. Fallback for browser-only dev preview: Mochi Python Server (/api/chat)
   if (!systemOverride) {
     try {
       const resp = await fetch(`${MOCHI_SERVER_HTTP}/api/chat`, {
@@ -259,77 +337,20 @@ export async function queryLMStudioBackend(
             ok: true,
             text: fixSelfAddressing(data.text, petName, targetUser),
             model: data.source || `${cfg.mode === 'api' ? 'API' : 'LM Studio'} (${cfg.model})`,
+            actions: data.action ? [data.action] : [],
+            mood: data.mood || 'happy',
           };
         }
       }
     } catch {}
   }
 
-  // 2. Try Tauri Rust backend (curl POST, supporting both local and 3rd-party auth)
-  try {
-    const { invoke } = await import('@tauri-apps/api/core');
-
-    // Extract and learn memories in background
-    try {
-      extractMemoryHeuristic(prompt);
-    } catch {}
-
-    const relevantMems = memoryStore.getRelevantMemories(prompt, 3);
-    const memPromptBlock = formatMemoriesForPrompt(relevantMems);
-    const activeApp = activeAppStore.getCurrentApp();
-    const appPromptBlock =
-      activeApp && activeApp.appName !== 'Desktop'
-        ? `\n[User's Active Window: ${activeApp.appName} - "${activeApp.windowTitle || 'Active'}"]\n`
-        : '';
-
-    const sysPrompt =
-      systemOverride ||
-      `Your name is ${petName}. You are a sweet, cute desktop companion for ${targetUser}. CRITICAL: Your name is ${petName}, and the human's name is ${targetUser}. When ${targetUser} says 'Hey ${petName}', greet them back as 'Hi ${targetUser}!' — NEVER call the human ${petName}! Reply in 1 short, cheerful sentence. When ${targetUser} asks to find places, restaurants, news, facts, or questions needing web knowledge, output: [ACTION: web_search {"query": "<search query>"}]. When ${targetUser} asks you to look at, inspect, or see what is on their screen, desktop, or check an error or code, output: [ACTION: capture_screen {"autoAnalyze": true, "prompt": "${prompt}"}].\n${memPromptBlock}${appPromptBlock}`;
-
-    const payload = {
-      model: cfg.model,
-      messages: [
-        { role: 'system', content: sysPrompt },
-        { role: 'user', content: `Hey ${petName}!` },
-        {
-          role: 'assistant',
-          content: `Hi ${targetUser}! I'm ${petName}, so happy to be here with you!`,
-        },
-        { role: 'user', content: prompt },
-      ],
-      max_tokens: maxTokens,
-      temperature: 0.7,
-    };
-
-    const raw = await invoke<string>('lm_studio_chat', {
-      payloadJson: JSON.stringify(payload),
-      baseUrl: cfg.baseUrl,
-      apiKey: cfg.apiKey || null,
-    });
-    const data = JSON.parse(raw);
-    const content = data.choices?.[0]?.message?.content?.trim() || '';
-    if (content) {
-      const cleaned = fixSelfAddressing(
-        content.replace(/\[(?:ACTION|[A-Z_]+):?[\s\S]*?\]/gi, '').trim(),
-        petName,
-        targetUser
-      );
-      const prefix = cfg.mode === 'api' ? 'API' : 'LM Studio';
-    return {
-      ok: true,
-      text: cleaned,
-      model: `${prefix} (${data.model || cfg.model})`,
-    };
-  }
-} catch (e) {
-  console.warn('Model query error:', e);
-}
-
-return {
-  ok: false,
-  text: '',
-  model: 'offline',
-};
+  return {
+    ok: false,
+    text: '',
+    model: 'offline',
+    actions: [],
+  };
 }
 
 export async function queryVisionBackend(

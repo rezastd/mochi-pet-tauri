@@ -1,6 +1,6 @@
 <script lang="ts">
   import { createEventDispatcher } from 'svelte';
-  import { profileStore, type AvatarType } from '../lib/profile';
+  import { profileStore, sanitizeCompanionName, type AvatarType } from '../lib/profile';
   import { mood } from '../lib/mood';
   import AvatarPicker from './AvatarPicker.svelte';
 
@@ -11,18 +11,24 @@
   let petNameInput = $profileStore.petName || 'Mochi';
   let userNameInput = $profileStore.userName === 'Friend' ? '' : $profileStore.userName;
 
-  const petNameSuggestions = ['Mochi 🍡', 'Boba 🧋', 'Matcha 🍵', 'Koko 🐾', 'Yuki ❄️'];
+  const petNameSuggestions = [
+    { label: 'Mochi 🍡', name: 'Mochi' },
+    { label: 'Boba 🧋', name: 'Boba' },
+    { label: 'Matcha 🍵', name: 'Matcha' },
+    { label: 'Koko 🐾', name: 'Koko' },
+    { label: 'Yuki ❄️', name: 'Yuki' },
+  ];
 
   function handleSelectSuggestion(name: string) {
-    petNameInput = name.replace(/[\uD800-\uDBFF\uDC00-\uDFFF\u2600-\u27BF]/g, '').trim();
+    petNameInput = name;
   }
 
   function nextStep() {
     if (step === 1) {
-      if (!petNameInput.trim()) petNameInput = 'Mochi';
+      petNameInput = sanitizeCompanionName(petNameInput, 'Mochi');
       step = 2;
     } else if (step === 2) {
-      if (!userNameInput.trim()) userNameInput = 'Friend';
+      userNameInput = sanitizeCompanionName(userNameInput, 'Friend');
       step = 3;
     } else {
       finish();
@@ -30,10 +36,14 @@
   }
 
   function finish() {
-    profileStore.completeOnboarding(petNameInput, userNameInput, avatarChoice);
+    const cleanPet = sanitizeCompanionName(petNameInput, 'Mochi');
+    const cleanUser = sanitizeCompanionName(userNameInput, 'Friend');
+    petNameInput = cleanPet;
+    userNameInput = cleanUser;
+    profileStore.completeOnboarding(cleanPet, cleanUser, avatarChoice);
     mood.setExcited();
     mood.addAffection(25);
-    dispatch('completed', { petName: petNameInput, userName: userNameInput });
+    dispatch('completed', { petName: cleanPet, userName: cleanUser });
   }
 </script>
 
@@ -65,10 +75,10 @@
             <button
               type="button"
               class="sug-pill"
-              class:selected={petNameInput === sug.replace(/[\uD800-\uDBFF\uDC00-\uDFFF\u2600-\u27BF]/g, '').trim()}
-              on:click={() => handleSelectSuggestion(sug)}
+              class:selected={petNameInput.trim().toLowerCase() === sug.name.toLowerCase()}
+              on:click={() => handleSelectSuggestion(sug.name)}
             >
-              {sug}
+              {sug.label}
             </button>
           {/each}
         </div>

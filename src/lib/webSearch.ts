@@ -21,10 +21,8 @@ export interface WebFetchResult {
   status: number;
 }
 
-const MOCHI_SERVER_HTTP = 'http://localhost:8765';
-
 /**
- * Searches the web using Tauri Rust backend, Python server, or Wikipedia fallback.
+ * Searches the web using Tauri Rust backend (single source of truth) or Wikipedia browser fallback.
  * Zero API keys required by default!
  */
 export async function performWebSearch(
@@ -45,7 +43,7 @@ export async function performWebSearch(
   const apiKey = options?.apiKey ?? profile.tavilyApiKey ?? '';
   const engine = options?.engine ?? (profile.defaultSearchEngine || 'auto');
 
-  // 1. Try Tauri Rust backend (zero CORS, native curl, super fast)
+  // 1. Tauri Rust backend (zero CORS, native curl, single source of truth)
   try {
     const { invoke } = await import('@tauri-apps/api/core');
     const res = await invoke<WebSearchResponse>('web_search', {
@@ -57,31 +55,11 @@ export async function performWebSearch(
     if (res && Array.isArray(res.results) && res.results.length > 0) {
       return res;
     }
-  } catch (err) {
-    // console.debug('Tauri web_search not available or failed, falling back:', err);
+  } catch {
+    // Non-Tauri browser preview fallback below
   }
 
-  // 2. Try Mochi Python Server (/api/web/search)
-  try {
-    const resp = await fetch(`${MOCHI_SERVER_HTTP}/api/web/search`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        query: q,
-        max_results: maxResults,
-      }),
-    });
-    if (resp.ok) {
-      const data = await resp.json();
-      if (data && Array.isArray(data.results) && data.results.length > 0) {
-        return data;
-      }
-    }
-  } catch (err) {
-    // console.debug('Mochi server web search unavailable, falling back:', err);
-  }
-
-  // 3. Browser direct Wikipedia full-text fallback
+  // 2. Browser direct Wikipedia full-text fallback (for browser-only dev preview)
   try {
     const encoded = encodeURIComponent(q);
     const wikiFulltextUrl = `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encoded}&utf8=&format=json&origin=*&srlimit=${maxResults}`;
@@ -155,7 +133,7 @@ export async function performWebFetch(
 
   const maxChars = options?.maxChars ?? 3500;
 
-  // 1. Try Tauri Rust backend
+  // 1. Tauri Rust backend (single source of truth)
   try {
     const { invoke } = await import('@tauri-apps/api/core');
     const res = await invoke<WebFetchResult>('web_fetch', {
@@ -165,25 +143,8 @@ export async function performWebFetch(
     if (res && res.content) {
       return res;
     }
-  } catch (err) {
-    // console.debug('Tauri web_fetch fallback:', err);
-  }
-
-  // 2. Try Mochi Python Server
-  try {
-    const resp = await fetch(`${MOCHI_SERVER_HTTP}/api/web/fetch`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        url: targetUrl,
-        max_chars: maxChars,
-      }),
-    });
-    if (resp.ok) {
-      return await resp.json();
-    }
-  } catch (err) {
-    // console.debug('Python web fetch failed:', err);
+  } catch {
+    // Non-Tauri fallback
   }
 
   return {

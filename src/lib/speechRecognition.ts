@@ -1,3 +1,24 @@
+import type { SttEngine } from './profile';
+
+/**
+ * Returns true when running on Windows (where WebView2 lacks usable Web Speech dictation).
+ */
+export function isWindowsPlatform(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const platform = `${navigator.platform || ''} ${navigator.userAgent || ''}`;
+  return /Win(dows|32|64|CE)/i.test(platform);
+}
+
+/**
+ * Determines whether browser Web Speech API should be armed alongside Silero VAD + Whisper.
+ */
+export function shouldUseWebSpeech(sttEngine: SttEngine = 'auto'): boolean {
+  if (sttEngine === 'whisper') return false;
+  if (sttEngine === 'webspeech') return true;
+  // 'auto': skip broken WebView2 Web Speech on Windows, keep Apple Dictation on macOS
+  return !isWindowsPlatform();
+}
+
 /**
  * Real-time Speech-to-Text recognizer using Web Speech Recognition API
  * Includes mute guard to prevent acoustic self-hearing feedback loops.
@@ -5,12 +26,18 @@
 export function createSpeechRecognizer(callbacks: {
   onTranscript: (text: string) => void;
   onListeningChange?: (listening: boolean) => void;
+  sttEngine?: SttEngine;
 }) {
   if (typeof window === 'undefined') return null;
 
+  let enabled = shouldUseWebSpeech(callbacks.sttEngine ?? 'auto');
+  if (!enabled) {
+    console.log('[SpeechRecognition] Disabled for current platform/setting; using Silero VAD + faster-whisper.');
+  }
+
   const SpeechRec = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
   if (!SpeechRec) {
-    console.warn('SpeechRecognition API not available in this browser context.');
+    console.warn('SpeechRecognition API not available in this browser context; using Whisper via VAD.');
     return null;
   }
 
@@ -26,14 +53,14 @@ export function createSpeechRecognizer(callbacks: {
     let lastResultAt = 0;
 
     recognizer.onresult = (event: any) => {
-      if (muted) {
-        console.log('[SpeechRecognition] Discarded speech during muted state (echo guard)');
+      if (muted || !enabled) {
+        console.log('[SpeechRecognition] Discarded speech during muted/disabled state');
         return;
       }
       for (let i = event.resultIndex; i < event.results.length; i++) {
         if (event.results[i].isFinal) {
           const transcript = event.results[i][0]?.transcript?.trim();
-          if (transcript && !muted) {
+          if (transcript && !muted && enabled) {
             console.log('[SpeechRecognition] Transcribed speech:', transcript);
             lastResultAt = Date.now();
             callbacks.onTranscript(transcript);
@@ -58,14 +85,14 @@ export function createSpeechRecognizer(callbacks: {
 
     let restartTimer: any = null;
     const safeStart = () => {
-      if (!active || unavailable) return;
+      if (!active || unavailable || !enabled) return;
       try {
         recognizer.start();
       } catch (e) {
         // Retry with backoff if start failed (e.g. invalid state or window unfocused)
         clearTimeout(restartTimer);
         restartTimer = setTimeout(() => {
-          if (active && !unavailable) {
+          if (active && !unavailable && enabled) {
             try {
               recognizer.start();
             } catch {}
@@ -76,7 +103,7 @@ export function createSpeechRecognizer(callbacks: {
 
     recognizer.onend = () => {
       // Auto-restart continuous listening if still active
-      if (active) {
+      if (active && enabled) {
         safeStart();
       } else {
         callbacks.onListeningChange?.(false);
@@ -85,7 +112,7 @@ export function createSpeechRecognizer(callbacks: {
 
     return {
       start: () => {
-        if (active || unavailable) return;
+        if (active || unavailable || !enabled) return;
         active = true;
         safeStart();
       },
@@ -99,7 +126,21 @@ export function createSpeechRecognizer(callbacks: {
         } catch (e) {}
       },
       ensureActive: () => {
-        if (active && !unavailable) {
+        if (active && !unavailable && enabled) {
+          safeStart();
+        }
+      },
+      setEnabled: (nextEnabled: boolean) => {
+        enabled = nextEnabled;
+        if (!enabled && active) {
+          active = false;
+          clearTimeout(restartTimer);
+          try {
+            recognizer.stop();
+            callbacks.onListeningChange?.(false);
+          } catch {}
+        } else if (enabled && !active && !unavailable) {
+          active = true;
           safeStart();
         }
       },
@@ -108,7 +149,7 @@ export function createSpeechRecognizer(callbacks: {
       },
       isMuted: () => muted,
       isActive: () => active,
-      isAvailable: () => !unavailable,
+      isAvailable: () => !unavailable && enabled,
       /** ms timestamp of the last final transcript (used to de-dupe against Whisper). */
       lastResultAt: () => lastResultAt,
     };
