@@ -9,6 +9,7 @@ export type AvatarType =
   | 'penguin'
   | 'dino'
   | 'anime'
+  | 'realistic'
   | 'vrm'
   | 'qiqi'
   | 'custom_vrm';

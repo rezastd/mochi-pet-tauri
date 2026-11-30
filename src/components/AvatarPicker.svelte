@@ -1,5 +1,5 @@
 <script lang="ts">
-  /** Character picker: Cute 2D pets, 2.5D anime girl, Mina 3D, or Qiqi 3D companion. */
+  /** Character picker: Cute 2D pets, 2.5D anime girl, photoreal human, Mina 3D, or Qiqi 3D companion. */
   import { createEventDispatcher } from 'svelte';
   import { profileStore, type AvatarType } from '../lib/profile';
 
@@ -17,6 +17,7 @@
     { id: 'penguin' as AvatarType, label: 'Pip Penguin', desc: 'Chubby waddling buddy' },
     { id: 'dino' as AvatarType, label: 'Yuki Dino', desc: 'Tiny pastel dinosaur' },
     { id: 'anime' as AvatarType, label: 'Anime Girl', desc: '2.5D anime companion' },
+    { id: 'realistic' as AvatarType, label: 'Real Human', desc: 'Photoreal video companion' },
     { id: 'vrm' as AvatarType, label: 'Mina 3D', desc: 'Full 3D, turns & follows' },
     { id: 'qiqi' as AvatarType, label: 'Qiqi 3D', desc: 'Adorable 3D companion' },
     ...($profileStore.customVrmUrl
@@ -44,6 +45,11 @@
     profileStore.removeCustomAvatar();
     value = 'vrm';
     dispatch('change', 'vrm');
+  }
+
+  function hideBrokenThumb(e: Event) {
+    const img = e.currentTarget as HTMLImageElement | null;
+    if (img) img.style.display = 'none';
   }
 
   function handleFileSelected(e: Event) {
@@ -79,6 +85,17 @@
         <div class="thumb">
           {#if opt.id === 'anime'}
             <img src="/avatars/anime/idle.png" alt="Anime girl" draggable="false" />
+          {:else if opt.id === 'realistic'}
+            <div class="real-thumb-wrap">
+              <span class="custom-vrm-thumb" aria-hidden="true">🧑</span>
+              <img
+                src="/avatars/real/thumbnail.png"
+                alt="Real human"
+                draggable="false"
+                class="vrm-thumb real-thumb-img"
+                on:error={hideBrokenThumb}
+              />
+            </div>
           {:else if opt.id === 'vrm'}
             <img src="/avatars/vrm/thumbnail.jpg" alt="3D companion" draggable="false" class="vrm-thumb" />
           {:else if opt.id === 'qiqi'}
@@ -169,6 +186,8 @@
         </div>
         {#if opt.id === 'vrm' || opt.id === 'qiqi' || opt.id === 'custom_vrm'}
           <span class="badge-3d">3D</span>
+        {:else if opt.id === 'realistic'}
+          <span class="badge-3d">REAL</span>
         {:else if opt.id !== 'mochi' && opt.id !== 'anime'}
           <span class="badge-pet">PET</span>
         {/if}
@@ -360,6 +379,23 @@
 
   .custom-vrm-thumb {
     font-size: 26px;
+  }
+
+  .real-thumb-wrap {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .thumb img.real-thumb-img {
+    position: absolute;
+    inset: 0;
+    object-position: 50% 18%;
+    transform: scale(1.22);
+    transform-origin: 50% 25%;
   }
 
   .label {

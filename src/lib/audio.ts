@@ -1,6 +1,60 @@
 import { writable, get } from 'svelte/store';
 
 export const isSpeaking = writable<boolean>(false);
+/** Smoothed normalized speech volume (0..1) from active Web Audio analyser. */
+export const speechLevel = writable<number>(0);
+/** True while an AnalyserNode is attached to currently playing TTS audio. */
+export const speechLevelLive = writable<boolean>(false);
+
+let meterCtx: AudioContext | null = null;
+let meterRaf = 0;
+let activeAnalyser: AnalyserNode | null = null;
+let smoothedLevel = 0;
+let lastEmittedLevel = -1;
+
+function startMeter(analyser: AnalyserNode) {
+  if (activeAnalyser === analyser && meterRaf) return;
+  if (meterRaf) {
+    cancelAnimationFrame(meterRaf);
+    meterRaf = 0;
+  }
+  activeAnalyser = analyser;
+  smoothedLevel = 0;
+  lastEmittedLevel = -1;
+  speechLevelLive.set(true);
+
+  const buf = new Float32Array(analyser.fftSize);
+  const tick = () => {
+    if (activeAnalyser !== analyser) return;
+    analyser.getFloatTimeDomainData(buf);
+    let sum = 0;
+    for (let i = 0; i < buf.length; i++) {
+      sum += buf[i] * buf[i];
+    }
+    const rms = Math.sqrt(sum / buf.length);
+    const raw = Math.min(1, rms * 5);
+    const coeff = raw > smoothedLevel ? 0.5 : 0.15;
+    smoothedLevel = smoothedLevel + (raw - smoothedLevel) * coeff;
+    if (Math.abs(smoothedLevel - lastEmittedLevel) > 0.02) {
+      lastEmittedLevel = smoothedLevel;
+      speechLevel.set(smoothedLevel);
+    }
+    meterRaf = requestAnimationFrame(tick);
+  };
+  meterRaf = requestAnimationFrame(tick);
+}
+
+function stopMeter() {
+  if (meterRaf) {
+    cancelAnimationFrame(meterRaf);
+    meterRaf = 0;
+  }
+  activeAnalyser = null;
+  smoothedLevel = 0;
+  lastEmittedLevel = -1;
+  speechLevel.set(0);
+  speechLevelLive.set(false);
+}
 
 /** Incremented on every speakText() call so stale watchdogs don't reset newer speech. */
 let speakToken = 0;
@@ -117,6 +171,7 @@ function selectWebFallbackProfile(voiceId: string): {
 
 class MochiAudioPlayer {
   private ctx: AudioContext | null = null;
+  private analyser: AnalyserNode | null = null;
   private queue: Float32Array[] = [];
   private currentSource: AudioBufferSourceNode | null = null;
   private isPlaying = false;
@@ -127,6 +182,9 @@ class MochiAudioPlayer {
     if (!this.ctx || this.ctx.state === 'closed') {
       const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
       this.ctx = new AudioCtx({ sampleRate: this.sampleRate });
+      this.analyser = this.ctx.createAnalyser();
+      this.analyser.fftSize = 1024;
+      this.analyser.connect(this.ctx.destination);
     }
     if (this.ctx.state === 'suspended') {
       this.ctx.resume();
@@ -172,6 +230,7 @@ class MochiAudioPlayer {
     if (this.queue.length === 0) {
       if (!this.currentSource) {
         this.isPlaying = false;
+        stopMeter();
         isSpeaking.set(false);
       }
       return;
@@ -186,7 +245,10 @@ class MochiAudioPlayer {
 
     const source = ctx.createBufferSource();
     source.buffer = buffer;
-    source.connect(ctx.destination);
+    source.connect(this.analyser ?? ctx.destination);
+    if (this.analyser) {
+      startMeter(this.analyser);
+    }
 
     const currentTime = ctx.currentTime;
     const startTime = Math.max(currentTime, this.nextPlayTime);
@@ -202,6 +264,7 @@ class MochiAudioPlayer {
         this.scheduleNext(ctx);
       } else {
         this.isPlaying = false;
+        stopMeter();
         isSpeaking.set(false);
       }
     };
@@ -212,6 +275,7 @@ class MochiAudioPlayer {
     if (this.ctx && this.ctx.state !== 'closed') {
       this.ctx.close();
       this.ctx = null;
+      this.analyser = null;
     }
   }
 }
@@ -239,6 +303,7 @@ export async function stopSpeech() {
       window.speechSynthesis.cancel();
     } catch {}
   }
+  stopMeter();
   isSpeaking.set(false);
 }
 
@@ -268,6 +333,7 @@ export async function speakText(text: string, onEnd?: () => void) {
   setTimeout(() => {
     if (speakToken === watchdogToken && get(isSpeaking)) {
       console.warn('[Audio] Speech watchdog reset isSpeaking');
+      stopMeter();
       isSpeaking.set(false);
     }
   }, maxSpeakMs);
@@ -292,15 +358,35 @@ export async function speakText(text: string, onEnd?: () => void) {
         currentHtmlAudio = audio;
         isSpeaking.set(true);
 
+        try {
+          const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+          if (AudioCtx) {
+            if (!meterCtx || meterCtx.state === 'closed') {
+              meterCtx = new AudioCtx();
+            }
+            if (meterCtx.state === 'suspended') {
+              await meterCtx.resume();
+            }
+            const src = meterCtx.createMediaElementSource(audio);
+            const an = meterCtx.createAnalyser();
+            an.fftSize = 1024;
+            src.connect(an);
+            an.connect(meterCtx.destination);
+            startMeter(an);
+          }
+        } catch {}
+
         audio.onended = () => {
           URL.revokeObjectURL(url);
           if (currentHtmlAudio === audio) currentHtmlAudio = null;
+          stopMeter();
           isSpeaking.set(false);
           onEnd?.();
         };
         audio.onerror = () => {
           URL.revokeObjectURL(url);
           if (currentHtmlAudio === audio) currentHtmlAudio = null;
+          stopMeter();
           isSpeaking.set(false);
         };
 
@@ -312,6 +398,7 @@ export async function speakText(text: string, onEnd?: () => void) {
           console.warn('[Audio] HTML audio play() failed, falling back:', playErr);
           URL.revokeObjectURL(url);
           if (currentHtmlAudio === audio) currentHtmlAudio = null;
+          stopMeter();
           isSpeaking.set(false);
         }
       }
@@ -332,6 +419,7 @@ export async function speakText(text: string, onEnd?: () => void) {
     const estMs = Math.max(1500, Math.round((words / 2.6) * 1000) + 600);
 
     setTimeout(() => {
+      stopMeter();
       isSpeaking.set(false);
       onEnd?.();
     }, estMs);
@@ -353,10 +441,12 @@ export async function speakText(text: string, onEnd?: () => void) {
 
     isSpeaking.set(true);
     utterance.onend = () => {
+      stopMeter();
       isSpeaking.set(false);
       onEnd?.();
     };
     utterance.onerror = () => {
+      stopMeter();
       isSpeaking.set(false);
     };
 

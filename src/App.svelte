@@ -2,6 +2,7 @@
   import { onMount, onDestroy } from 'svelte';
   import PetCanvas from './PetCanvas.svelte';
   import AnimeGirlCanvas from './AnimeGirlCanvas.svelte';
+  import RealisticHumanCanvas from './RealisticHumanCanvas.svelte';
   import Vrm3DCanvas from './Vrm3DCanvas.svelte';
   import type { Gesture } from './lib/vrm/animator';
   import OnboardingModal from './components/OnboardingModal.svelte';
@@ -456,6 +457,8 @@
       statusText = `Ready for whatever you need, ${$profileStore.userName}! 🌸`;
     }
   }
+
+  $: isThinking = typeof statusText === 'string' && statusText.startsWith('Thinking') && !$isSpeaking;
 
   $: if ($isSpeaking !== prevCompanionSpeaking) {
     prevCompanionSpeaking = $isSpeaking;
@@ -1601,6 +1604,24 @@
           on:pet={(e) => handlePet(e.detail?.zone ?? 'head', false)}
         />
       {/key}
+    {:else if $profileStore.avatar === 'realistic'}
+      <RealisticHumanCanvas
+        mood={$mood}
+        {isListening}
+        isSpeaking={$isSpeaking}
+        {isThinking}
+        {isDancing}
+        {isHeadOnPalm}
+        affection={$petStats.affection}
+        hunger={$petStats.hunger}
+        energy={$petStats.energy}
+        name={$profileStore.petName}
+        compact={uiHidden}
+        fullHeight={isFullscreenHeight}
+        {petSignal}
+        {feedSignal}
+        on:pet={() => handlePet('head', false)}
+      />
     {:else if $profileStore.avatar === 'anime'}
       <AnimeGirlCanvas
         mood={$mood}
